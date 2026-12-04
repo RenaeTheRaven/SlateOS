@@ -17,7 +17,7 @@ index 08a9caa8..dc88b9f6 100644
                  mSurfaceControl.setLayer(SCREEN_FREEZE_LAYER_SCREENSHOT);
                  mSurfaceControl.setAlpha(0);
 diff --git a/services/core/java/com/android/server/wm/TaskSnapshotController.java b/services/core/java/com/android/server/wm/TaskSnapshotController.java
-index a1868e6f..61bec2c4 100644
+index 70d60048..61bec2c4 100644
 --- a/services/core/java/com/android/server/wm/TaskSnapshotController.java
 +++ b/services/core/java/com/android/server/wm/TaskSnapshotController.java
 @@ -225,7 +225,11 @@ class TaskSnapshotController {
@@ -33,26 +33,3 @@ index a1868e6f..61bec2c4 100644
      }
  
      private Rect minRect(Rect rect1, Rect rect2) {
-@@ -287,6 +291,22 @@ class TaskSnapshotController {
-         final int width = mainWindow.getFrameLw().width();
-         final int height = mainWindow.getFrameLw().height();
- 
-+        if (!ThreadedRenderer.isAvailable()) {
-+            // Slate OS, software rendering: no render thread to draw a
-+            // hardware bitmap with.  The same picture in an ordinary bitmap;
-+            // createGraphicBufferHandle() copies it into a gralloc buffer.
-+            if (width <= 0 || height <= 0) {
-+                return null;
-+            }
-+            final Bitmap swBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-+            final android.graphics.Canvas sc = new android.graphics.Canvas(swBitmap);
-+            sc.drawColor(color);
-+            decorPainter.setInsets(mainWindow.mContentInsets, mainWindow.mStableInsets);
-+            decorPainter.drawDecors(sc, null /* statusBarExcludeFrame */);
-+            return new TaskSnapshot(swBitmap.createGraphicBufferHandle(),
-+                    topChild.getConfiguration().orientation, mainWindow.mStableInsets,
-+                    ActivityManager.isLowRamDeviceStatic() /* reduced */, 1.0f /* scale */);
-+        }
-         final RenderNode node = RenderNode.create("TaskSnapshotController", null);
-         node.setLeftTopRightBottom(0, 0, width, height);
-         node.setClipToBounds(false);

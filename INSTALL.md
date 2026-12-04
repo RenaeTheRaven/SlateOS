@@ -99,7 +99,22 @@ removed.
    android/scripts/ios-standalone.sh boot-install
    android/scripts/ios-standalone.sh start           # screen dark: press Home once
    ```
-   Android should come up with the cable pulled.  If it does:
+   Android should come up with the cable pulled.  With the cable in and
+   the computer's store running, the tablet takes the computer's store
+   instead (`slate-android status` says which); pull the cable before
+   Home, or stop the store, to see the flash start.  If it does:
+
+   **Replacing an installation** (a new image or kernel, later): System is
+   nearly full by then (10 MiB free on the test iPad), so
+
+   ```bash
+   android/scripts/standalone.sh pack && android/scripts/standalone.sh seed
+   ( cd "$PACK" && find . -type f ! -name MANIFEST.sha256 ! -name '*.log' | sort | xargs sha256sum > MANIFEST.sha256 )
+   MARGIN_KB=8192 android/scripts/ios-standalone.sh store-install   # the old image is removed first: no room for two
+   android/scripts/ios-standalone.sh boot-install                   # likewise the old kernel
+   ```
+   (`PACK` is `$STORE/standalone`.)  Between the removal and the end of
+   the copy the tablet starts only from the computer; iOS is not affected.
 5. The daemon, so that no computer is needed again:
 
    ```bash
