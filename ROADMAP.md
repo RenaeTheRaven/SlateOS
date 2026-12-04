@@ -10,11 +10,11 @@ was last tested on the iPad, not promises.
 | item | state |
 |---|---|
 | Boot to the launcher from the computer's store | verified |
-| Start without a computer, system image read from the iPad's flash | verified (2026-12-03); to be repeated with the current image |
+| Start without a computer, system image read from the iPad's flash | verified (2026-12-03); the current image and kernel installed and started from the flash on 2026-12-04, with the cable attached to watch |
 | Wi-Fi start reliability | the bus fault behind the failures is detected and repaired; verified with injected faults and eight restarts in a row (2026-12-04) |
-| NewPipe at 360p and 480p | verified from the computer's store; to be repeated from the flash |
+| NewPipe at 360p and 480p | verified from the flash: 30 frames a second at both, no audio gap (2026-12-04) |
 | Recovery of Android's data after a power cut | the launcher repairs the filesystem before mounting it; verified on the tablet with the disk cut under load (53 of 53 promised files whole), and with simulated cuts in the emulator (`android/storage/`). Damage beyond a journal replay: emulator only |
-| Smaller, faster system image | a 64 KiB SquashFS block size read 44% less than 128 KiB in the application-switching test and took 22% less time (2026-12-04); not yet in the installed image |
+| Smaller, faster system image | a 64 KiB SquashFS block size read 44% less than 128 KiB in the application-switching test and took 22% less time (2026-12-04); installed on the tablet the same day |
 | Battery use, charging, sleep and wake with the cable out | not measured yet |
 | Services a Wi-Fi-only tablet does not need | removed or stopped where nothing depends on them (verified on the tablet); telephony's packages stay, because applications ask them questions |
 

@@ -8,5 +8,5 @@ bash scripts/fetch-lvgl.sh >/dev/null
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 cc -O1 -Wall -DLV_CONF_INCLUDE_SIMPLE -I. -Ibuild/lvgl -Isrc -D_GNU_SOURCE \
-    tests/test-weather.c src/ui/live.c -lm -o "$out/test-weather"
+    tests/test-weather.c src/ui/live.c src/ui/weather.c -lm -o "$out/test-weather"
 "$out/test-weather" tests/data

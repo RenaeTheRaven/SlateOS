@@ -63,7 +63,10 @@ BK="${BK:-$ART/ios-backup}"                      # what was taken off iOS
 LOG="${LOG:-$ART/ios-standalone.log}"
 LD=/System/Library/LinguisticData
 SLATE=/slate
-MARGIN_KB=$((50 * 1024))                         # left free on System, always
+# left free on System after a store-install.  50 MiB was the first
+# installation's rule; since the data seed went in there are 11 MiB, and a
+# replacement of the same size needs MARGIN_KB=8192 (the seed's own margin)
+MARGIN_KB="${MARGIN_KB:-$((50 * 1024))}"
 export BOARD_MODEL=iPad2,1
 
 say()  { printf '==> %s\n' "$*"; }
@@ -327,7 +330,23 @@ a failed boot look the same); if the screen is dark, hold Power + Home ten secon
 # ----------------------------------------------------------------- store ---
 cmd_boot_install() {
     record "boot-install: tools/k93-pcless.sh install"
+    # The port's installer writes each file beside the old one and renames
+    # when all are whole.  The kernel is 38 MB and System has 10 MiB free
+    # since the data seed went in: there is no room for two.  /kernelcache
+    # at the root is Slate OS's own file (iOS starts from its own, elsewhere),
+    # so the old one goes first; until the new one is in place the tablet
+    # can only be started from the computer.
+    [ -s "$ROOT/build/k93/pcless/kernelcache" ] || bash "$ROOT/tools/k93-pcless.sh" build
+    connect; system_rw
+    ios "rm -f /kernelcache.new /ramdisk.new /devicetree.new"       # left by an installation that ran out of room
+    local free need
+    free=$(free_kb); need=$(( $(stat -c%s "$ROOT/build/k93/pcless/kernelcache") / 1024 ))
+    if [ "$free" -lt $((need + 4096)) ]; then
+        ios "ls -l /kernelcache 2>/dev/null; rm -f /kernelcache; sync"
+        record_ios "boot-install: the old /kernelcache removed first (System had $((free / 1024)) MiB free, the new kernel is $((need / 1024)) MiB)"
+    fi
     bash "$ROOT/tools/k93-pcless.sh" install
+    ios "[ -s /kernelcache ] && [ ! -e /kernelcache.new ]" || fail "/kernelcache is not in place: the tablet starts only from the computer until boot-install succeeds"
     record "boot-install: done (/kernelcache /ramdisk /devicetree /usr/local/cascadia /usr/bin/linux)"
 }
 

@@ -42,6 +42,13 @@ int proc_run_pid(const char *cmd, proc_done_cb done, void *user, int *pid)
     return 0;
 }
 int proc_run(const char *cmd, proc_done_cb done, void *user) { return proc_run_pid(cmd, done, user, NULL); }
+/* the weather's commands run as the unprivileged user on the tablet; here there is none */
+bool proc_app_cred(proc_cred_t *c) { (void)c; return false; }
+int proc_run_as(const char *cmd, const proc_cred_t *cred, proc_done_cb done, void *user, int *pid)
+{
+    (void)cred;
+    return proc_run_pid(cmd, done, user, pid);
+}
 lv_timer_t *lv_timer_create(lv_timer_cb_t cb, uint32_t period, void *user) { return NULL; }
 
 int main(int argc, char **argv)

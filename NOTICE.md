@@ -36,6 +36,7 @@ Cascadia into a clone. Those files are Cascadia's, under its licence.
 - `devices/a5/scripts/apply-kernel-patches.py`
 - `devices/a5/scripts/assemble.py`
 - `devices/a5/scripts/build-alpine-rootfs.sh`
+- `devices/a5/tests/test-base-netconfig.py`
 - `devices/a5/tools/ios-ssh.sh`
 - `devices/a5/tools/p105-keys.c`
 - `devices/a5/tools/sgx/mkpack.py`
