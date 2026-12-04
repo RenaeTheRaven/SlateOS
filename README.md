@@ -67,7 +67,8 @@ detail.
 
 - **Android boots to the launcher** 45 to 55 s after the kernel starts.
 - **Starts without a computer**: the system image is read from the iPad's
-  own flash, from files that iOS itself put there.
+  own flash, from files that iOS itself put there; Android is up 55 to 59
+  seconds after the kernel starts.
 - **Real Android applications**, installed from their own sources: F-Droid,
   NewPipe, VLC, Aurora Store, Shattered Pixel Dungeon
   ([APP_COMPATIBILITY.md](APP_COMPATIBILITY.md)).
@@ -94,6 +95,10 @@ detail.
 - **Needs a jailbroken iOS, and a tap at every start.** The jailbreak used
   is semi-untethered: after each restart of iOS it has to be applied again
   by hand, and its exploit does not always succeed first time.
+- **A start can fail.** The loader that hands over from iOS crashed iOS
+  twice in about 18 runs; iOS restarts by itself and the start has to be
+  made again ten minutes later. Four of the release's five test starts
+  with the cable out worked.
 - **Security**: Android 8.1 at the December 2017 patch level with a 2017
   WebView, SELinux permissive, no verified boot, no encryption.
 - **No Google applications or services**, no Widevine, not a certified

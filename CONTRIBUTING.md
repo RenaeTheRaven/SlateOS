@@ -21,6 +21,18 @@ attachments. A contribution that contains them will be removed.
 - Paid applications, APKs from mirrors, or ways around licensing, DRM,
   authentication or device certification.
 
+## Where to put what
+
+- A result from a device, or a bug: an issue. The two forms ask what the
+  project needs to know, above all **where you saw it**: on the iPad or in
+  the emulator.
+- A security problem: [SECURITY.md](SECURITY.md), not a public issue.
+- A change: a pull request against `main`. The template's checklist is the
+  list above and the safety rules below.
+- Alpha 0.1 is frozen at the tag `v0.1.0-alpha`. Fixes to it are welcome;
+  new features go to `main` and, if experimental, under
+  `android/experimental/`.
+
 ## What helps most
 
 - **Results from another iPad.** Model, iOS version, what you ran, what

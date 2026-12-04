@@ -1,12 +1,42 @@
 # Building and booting Slate OS, Android edition
 
-> **From a clone of the published repository:** run `./fetch-upstream.sh` first
-> (README.md, "Getting the source").  Section 0 below describes the developer's
-> own arrangement: a second checkout beside Project Cascadia's, borrowing its
-> downloads.  In a single clone, do Cascadia's first-time steps for the iPad 2
-> instead (`./cascadia k93 doctor`, `./cascadia k93 firmware`, then its build,
-> as `devices/a5/docs/k93-bringup.md` describes) and continue at section 1.
-> **A build from a clean clone has not been tested yet.**
+## From a clone of the published repository
+
+This sequence was run on 2026-12-04 from a fresh clone of the GitHub
+repository, on the developer's computer, with an empty AOSP tree and an
+empty compiler cache (ALPHA_0.1.md has what came out).  The scripts'
+default locations are the developer's (`/mnt/development/SlateAndroid`);
+the variables below move them.  About 110 GB of disk.
+
+```bash
+./fetch-upstream.sh                 # Project Cascadia at the pinned commit
+./cascadia k93 doctor               # says what the host lacks (docker, git, python3, rsync)
+./cascadia k93 firmware             # Cascadia's step: the firmware files from your own IPSW.
+                                    # NOT run in the verification; without it the bundle
+                                    # builds, and has no Wi-Fi, touch or GPU firmware in it
+./cascadia k93 kernel
+./cascadia k93 rootfs
+export SLATE=$HOME/slate-build      # any directory with the room
+android/nand/build.sh $SLATE/nand-tools
+CASCADIA_EDITION=android K93NAND_DIR=$SLATE/nand-tools ./cascadia k93 build
+OUT=$SLATE android/gpu/build.sh     # the GPU driver; before the Android build
+export AOSP=$SLATE/aosp
+android/scripts/build.sh image      # the build container
+android/scripts/build.sh sync       # AOSP 8.1.0_r81, about 40 GB
+android/scripts/build.sh build      # 41 minutes here, with an empty cache
+```
+
+Then the store (`STORE=$SLATE/store AOSP=$SLATE/aosp android/scripts/store.sh ...`,
+section 3) and the iPad (sections 4 on, and INSTALL.md; `ART=$SLATE` for
+`ios-standalone.sh`).  **Not verified from a clone:** the firmware step,
+the GPU driver's data pack (section 1), and everything that needs the iPad:
+those were done from the developer's tree.
+
+The rest of this document is the developer's own arrangement: a second
+checkout beside Project Cascadia's, borrowing its downloads.  Skip
+section 0 in a single clone.
+
+---
 
 Everything runs from the worktree `/mnt/development/Project-Cascadia-android`
 (branch `android-experimental`).  Docker is the only host requirement beyond

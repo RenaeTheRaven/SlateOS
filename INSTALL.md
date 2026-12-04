@@ -108,12 +108,13 @@ removed.
    nearly full by then (10 MiB free on the test iPad), so
 
    ```bash
-   android/scripts/standalone.sh pack && android/scripts/standalone.sh seed
-   ( cd "$PACK" && find . -type f ! -name MANIFEST.sha256 ! -name '*.log' | sort | xargs sha256sum > MANIFEST.sha256 )
+   android/scripts/standalone.sh seed     # only if the seed should change (after seed-image, step 2)
+   android/scripts/standalone.sh pack     # the new image, and the manifest: after the seed
+   devices/a5/tools/k93-pcless.sh build   # only if the kernel changed
    MARGIN_KB=8192 android/scripts/ios-standalone.sh store-install   # the old image is removed first: no room for two
    android/scripts/ios-standalone.sh boot-install                   # likewise the old kernel
    ```
-   (`PACK` is `$STORE/standalone`.)  Between the removal and the end of
+   Between the removal and the end of
    the copy the tablet starts only from the computer; iOS is not affected.
 5. The daemon, so that no computer is needed again:
 
@@ -133,8 +134,26 @@ removed.
    iOS is busy** after a restart, and it gives up after 8.  Nothing on the
    screen says it is waiting.  Don't tap Jailbreak again and don't
    restart: a restart starts the wait over.
-   When the screen is dark, **press Home once.**
+   The signal is the screen going **black at once, without dimming
+   first**.  iOS's own auto-lock looks similar (it dims, then goes off)
+   and is not the signal.  The rule that covers both: whenever the screen
+   is black, **press Home once.**  The lock screen means it was
+   auto-lock: unlock and go on waiting.  White text on black, then
+   Android's animation, means the hand-over.
 4. Slate OS: Android's launcher about 70 s after the Home press.
+
+**When a start fails.**  Two things can go wrong before Slate OS runs,
+and iOS comes back from both by itself:
+
+- *The jailbreak's exploit fails*: iOS restarts while Carbon is working.
+  Tap Jailbreak again.
+- *The loader crashes iOS at the hand-over* (the screen goes black, then
+  the Apple logo appears without a press): about one hand-over in seven
+  on the test iPad (2 of 15).  Nothing is lost.  The hand-over's guard
+  then keeps iOS for 10 minutes, counted from the tap, so a Jailbreak
+  tapped straight away does nothing, however long you wait.  **Wait
+  until 10 minutes have passed since the first tap, restart iOS, and tap
+  Jailbreak again.**
 
 To stay in iOS instead: don't tap Jailbreak, or see RECOVERY.md section 2.
 

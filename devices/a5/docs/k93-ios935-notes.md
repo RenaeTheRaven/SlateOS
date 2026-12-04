@@ -1,7 +1,7 @@
 # iPad 2 (K93AP) on iOS 9.3.5 (13G36): plan, temporary boot, recovery
 
 Notes for an iPad2,1 that is still on its last iOS, 9.3.5 (13G36), and not
-jailbroken.  [k93-bringup.md](k93-bringup.md) was tested on iOS 6.1.3
+jailbroken.  [k93-bringup.md](https://github.com/rzxvx/Project-Cascadia/blob/8c1a982d254c6ddbd76b9976ea00c3c5480061c9/devices/a5/docs/k93-bringup.md) was tested on iOS 6.1.3
 (p0sixspwn) and on 8.4.1 (EverPwnage). Neither K93 test was on 9.3.5.
 
 ## What the port depends on, and what does not care about the iOS version

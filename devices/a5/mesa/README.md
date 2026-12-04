@@ -1,7 +1,7 @@
 # mesa/ — the SGX543MP2's Mesa driver
 
 A Gallium driver for the iPad mini's GPU, built into Mesa 26.1.8 for the
-device. The plan and the state of it: [docs/research/p105-mesa.md](../docs/research/p105-mesa.md)
+device. The plan and the state of it: [docs/research/p105-mesa.md](https://github.com/rzxvx/Project-Cascadia/blob/8c1a982d254c6ddbd76b9976ea00c3c5480061c9/devices/a5/docs/research/p105-mesa.md)
 (M12 on). It is the system's OpenGL once installed -- OpenGL ES 1 and 2,
 desktop OpenGL 2.1 through GLX and EGL (M35), dEQP-GLES2 16 859 / 91 and
 piglit's GL profile measured (M35, M36) -- and runs OpenGL ES 2.0 programs:

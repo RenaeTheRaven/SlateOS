@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: A security problem
+    url: https://github.com/bradysam121-art/SlateOS/blob/main/SECURITY.md
+    about: How to report one, and the security state of the release.
+  - name: The Linux port, the boot chain or the GPU driver
+    url: https://github.com/rzxvx/Project-Cascadia
+    about: Those belong to Project Cascadia, which Slate OS is built on.

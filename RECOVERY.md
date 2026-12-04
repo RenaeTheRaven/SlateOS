@@ -16,6 +16,7 @@ Commands are run on the computer, in the worktree, unless they start with
 |---|---|
 | Android is running, the cable is in | `ssh -i ~/.ssh/cascadia root@10.55.0.2 'slate-android stop; reboot'` -- iOS is up 30-140 s later |
 | Android is running, no cable | hold **Power + Home for 10 s** until the Apple logo; iOS starts.  With `/data` in memory nothing is lost that would have been kept anyway; with `/data` on the computer the launcher repairs it at the next start (section 4) |
+| the screen goes black after the Jailbreak tap, then the Apple logo appears by itself and iOS is back | the loader crashed iOS (about one hand-over in seven here; iOS's panic report names `kloader`).  Nothing is lost.  Wait until 10 minutes after the tap (the hand-over's guard), restart iOS, tap Jailbreak again |
 | the screen stays dark after the hand-over | press **Home once** (the loader leaves the iPad asleep; that is normal).  Still dark 30 s later: Power + Home for 10 s |
 | the tablet reset by itself to the Apple logo | a kernel panic (`panic=10` restarts into iOS).  Nothing to repair.  If it was on the cable, `ipad-runs/kernel-follow-*.log` on the computer has the kernel's last words |
 

@@ -133,8 +133,11 @@ are none, by decision (no microG, no signature spoofing).
 
 **Function:**
 
-- Needs the computer: the kernel is sent over USB and the system and data
-  images are served from it (`STANDALONE_INSTALL_PROPOSAL.md`).
+- Starts without a computer since 2026-12-03 (the system image is read
+  from the iPad's flash), but **what Android writes then is kept in
+  memory and lost at power-off**: nothing writes the flash
+  (`STORAGE_ARCHITECTURE.md`).  Data persists only with the computer's
+  store on the cable.
 - After every iOS reboot the jailbreak has to be re-applied by hand.
 - Video is decoded on the CPU: 480p is the practical ceiling, 360p the
   default (NewPipe: set once, see the log).
@@ -144,7 +147,8 @@ are none, by decision (no microG, no signature spoofing).
   `TextureView` and anything else that needs a hardware-accelerated
   window does not work.
 - No suspend-to-RAM: Android's sleep turns the backlight off and stops
-  drawing, the CPUs idle.  The hardware keys are untested under Android.
+  drawing, the CPUs idle; asleep the tablet draws 410 mA against 466 mA
+  awake and idle.  The Power key sleeps and wakes it (2026-12-04).
 - No camera, Bluetooth, sensors or rotation in Android yet; recording
   sound is untested
   (the kernel has the drivers; the HALs are not written).
@@ -190,17 +194,21 @@ The Android edition sits on the Linux port; a device needs that first.
       name, home directory and e-mail address: none.
 - [x] Paths contain no user name (`/mnt/development/...`); the ssh key is
       referred to as `~/.ssh/cascadia`.
-- [ ] **The git history carries the author's name and e-mail address in
-      every commit**, as git does.  If that should not be public, the
-      history has to be rewritten or squashed before a push: the owner's
-      decision.
-- [ ] Screenshots under `/mnt/development/SlateAndroid/shots` and
-      `ipad-runs` are outside the repository; before attaching any to a
-      release, look at each for the Wi-Fi network's name and for content
-      of the owner's.
-- [ ] `devices/`, `ui/` and the rest of the Linux edition in this branch
-      are the main branch's files: their own audit is the Linux edition's.
-- [ ] A build from a clean clone on a second machine.  (The GPU driver
-      alone is reproducible on this one: two builds, the same bytes.)
+- [x] **The git history carries the author's name and e-mail address in
+      every commit**, as git does.  The published repository therefore has
+      a history of its own, authored with GitHub's no-reply address
+      (2026-12-04); this development repository is not pushed anywhere.
+- [x] Screenshots under `/mnt/development/SlateAndroid/shots` and
+      `ipad-runs` are outside the repository.  The four published with
+      Alpha 0.1 were each looked at: no network name, no account, nothing
+      of the owner's.  The rule stands for any added later.
+- [x] `devices/`, `ui/` and the rest of the Linux edition in this branch
+      were audited with the rest for the publication (2026-12-04): the
+      owner's locality and a home-network address are replaced in the
+      published copy; upstream's files are fetched, not republished.
+- [x] A build from a clean clone (2026-12-04, from GitHub, on this
+      machine): everything but Cascadia's firmware step; 1393 of the
+      image's 1395 files the same bytes as the development build.
+- [ ] The same on a second machine.
 - [ ] A licence header or SPDX line on each of the edition's own source
       files (the HALs and scripts mostly have none yet).

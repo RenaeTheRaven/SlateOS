@@ -10,7 +10,7 @@ was last tested on the iPad, not promises.
 | item | state |
 |---|---|
 | Boot to the launcher from the computer's store | verified |
-| Start without a computer, system image read from the iPad's flash | verified (2026-12-03); the Alpha 0.1 image and kernel started from the flash with the cable out on 2026-12-04: boot completed 55 s after the kernel |
+| Start without a computer, system image read from the iPad's flash | verified (2026-12-03); the Alpha 0.1 image and kernel started from the flash with the cable out in four of five tries on 2026-12-04 (boot completed 55-59 s after the kernel); the fifth: the loader crashed iOS, which restarted itself |
 | Wi-Fi start reliability | the bus fault behind the failures is detected and repaired; verified with injected faults and eight restarts in a row (2026-12-04) |
 | NewPipe at 360p and 480p | verified from the flash: 30 frames a second at both, no audio gap (2026-12-04) |
 | Recovery of Android's data after a power cut | the launcher repairs the filesystem before mounting it; verified on the tablet with the disk cut under load (53 of 53 promised files whole), and with simulated cuts in the emulator (`android/storage/`). Damage beyond a journal replay: emulator only |
@@ -19,6 +19,10 @@ was last tested on the iPad, not promises.
 | Services a Wi-Fi-only tablet does not need | removed or stopped where nothing depends on them (verified on the tablet); telephony's packages stay, because applications ask them questions |
 
 ### Open, with a way forward
+
+- **The loader's crash at the hand-over** (twice in about 18 runs): the
+  loader is Project Cascadia's; a retry that needs no second tap would
+  have to live in the hand-over daemon, with its guards kept.
 
 - **Bluetooth, cameras, sensors, rotation**: the kernel has the drivers;
   Android's HALs are not written.

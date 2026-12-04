@@ -1674,3 +1674,42 @@ Four things failed first and were fixed, in both repositories:
 Not run in the clone: `./cascadia k93 firmware` (Apple's firmware files,
 made from an IPSW), so its boot bundle has no Wi-Fi, touch or GPU firmware;
 a boot of the clone's image (its files are those of the image on the iPad).
+
+### 2026-12-04, 15:15-16:25: the release tests -- repeated starts with the cable out
+
+The owner made each start (Jailbreak, wait, Home) with the cable out and
+put the cable back once Android was up; the tablet's own record was read
+then (`ipad-runs/20261204-release/`).  Between starts the tablet stayed
+on the cable until ten minutes had passed, which is the hand-over
+guard's interval.
+
+| | result |
+|---|---|
+| 15:31 | **no start.**  The daemon handed over ("iOS settled after 185 s"), and iOS panicked: panicked task `kloader`, "kernel abort type 4".  iOS restarted itself 13 s later.  The owner tapped Jailbreak again at 15:33 and the guard answered "handed over 444 s ago and iOS is back: staying this time": nothing happened for as long as they waited |
+| 15:45 | the flash ("no computer on the cable"); boot completed 59 s after the kernel; no crash; Power slept and woke it |
+| 16:02 | the flash; 58 s; no crash |
+| 16:16 | the flash; 56 s; no crash |
+
+- **The loader's crash is not new, only newly seen for what it is.**
+  iOS keeps its panic reports: `kloader` is the panicked task twice, on
+  2026-12-03 at 23:05 and today at 15:32, in about 18 runs.  (Today's
+  14:36 panic was the jailbreak's exploit, in WebKit.)  The loader is
+  Cascadia's; nothing was changed for the release.  INSTALL.md and
+  RECOVERY.md now say what the owner sees and what to do: wait out the
+  guard's ten minutes, restart iOS, tap again.
+- **The instructions failed the owner twice today**, and both are fixed
+  in INSTALL.md: "about 40 s" for a wait that can be minutes, and "when
+  the screen goes dark", which also describes iOS's auto-lock.  The rule
+  now: whenever the screen is black, press Home; the lock screen means
+  keep waiting.
+- Charging, between the starts: 100% and the current at 0.  No wall
+  charger was to hand.
+- The other release checks, on the computer: the two missing Python
+  modules installed (10 of 11 tests pass; the eleventh is Cascadia's and
+  takes a decrypted boot loader as its argument: not run); the build
+  container builds from its Dockerfile with no cached layer; `adbd`
+  differs between the clone's build and this tree's in 27 bytes -- the
+  build number in its version string (this tree's `adbd` was last linked
+  on 2026-12-02), and the build ID and debug-link checksum that follow;
+  101 relative links in the published documents resolve; the final audit
+  of the publication's whole history found nothing private.
