@@ -66,6 +66,8 @@ assistant).
 ## Project
 
 - A licence header on each of Slate OS's own source files.
-- A build from a clean clone on a second machine.
-- Two builds of one commit compared byte for byte (only the GPU driver has
-  been so far).
+- A build from a clean clone on a second machine (done on the first, from
+  GitHub, 2026-12-04: everything but Apple's firmware step).
+- Two builds of one commit compared byte for byte: the GPU driver is
+  identical; of the Android image's 1395 files, 1393 are, and the other
+  two carry the build date.

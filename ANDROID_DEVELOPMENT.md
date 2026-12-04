@@ -1642,3 +1642,35 @@ read once a minute):
   frames a second (their estimate).  That is the software decoder's
   ceiling, as in VIDEO_ACCELERATION.md.
 - Alpha 0.1: ALPHA_0.1.md, milestone `ipad-alpha-0.1-20261204`.
+
+### 2026-12-04: the publication, and a build from a fresh clone of it
+
+The clean publication repository (`/mnt/development/SlateOS`, the fork's
+own files, upstream fetched at a pinned commit) was pushed to the owner's
+private GitHub repository after their approval.  Then, from fresh clones
+of GitHub (`/mnt/development/SlateAndroid/clonetest/`, its own AOSP tree
+and an empty compiler cache):
+
+| step | result |
+|---|---|
+| `git clone`, `./fetch-upstream.sh` | the development tree, but for the 11 files the publication changes |
+| tests | the UI's pass; 9 of 11 Python tests pass, two of upstream's need `unicorn` and `pyusb` |
+| the Linux shell | builds |
+| flash tools; kernel and boot bundle (Android edition) | build (5.5 minutes) |
+| the GPU driver for Android | builds; byte for byte the development build |
+| AOSP 8.1.0_r81 from nothing | synced (40 GB), 13 patches applied, **built in 41 minutes**; of the 1395 files in `/system`, 1393 are byte for byte those of image 31 that runs on the iPad; the two others are `build.prop` (the build date) and `adbd` |
+
+Four things failed first and were fixed, in both repositories:
+
+- the weather test had not been kept up with the code (it failed here too);
+- upstream's `test-base-netconfig.py` lacked a file in its stand-in tree;
+- the shell's build needed the owner's artwork, which is not in git: it
+  now draws a stand-in mark;
+- **frameworks/base patch 0005 could not apply to a pristine tree**: it
+  carried patch 0003's block a second time.  The working tree had both in
+  already, so no build here had ever applied it.  A clone could not have
+  built Android at all.
+
+Not run in the clone: `./cascadia k93 firmware` (Apple's firmware files,
+made from an IPSW), so its boot bundle has no Wi-Fi, touch or GPU firmware;
+a boot of the clone's image (its files are those of the image on the iPad).
