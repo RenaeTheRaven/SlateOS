@@ -75,21 +75,29 @@ def icons(out):
     open(os.path.join(out, "icons.h"), "w").write("".join(h))
 
 
-def logo(out):
+def mark():
+    """The Slate OS mark as an RGBA picture, and where it came from."""
     src = os.path.join(ASSETS, "logo.png")
+    mock = os.path.join(ASSETS, "NewOSIpad.png")
     if os.path.exists(src):
-        im = Image.open(src).convert("RGBA")
-        how = "assets/logo.png"
-    else:
-        mock = os.path.join(ASSETS, "NewOSIpad.png")
+        return Image.open(src).convert("RGBA"), "assets/logo.png"
+    if os.path.exists(mock):
         rgb = Image.open(mock).convert("RGB").crop((186, 8, 240, 56))
         im = Image.new("RGBA", rgb.size)
-        px = []
-        for (r, g, b) in rgb.getdata():
-            a = max(0, min(255, (max(r, g, b) - 45) * 255 // 120))
-            px.append((r, g, b, a))
-        im.putdata(px)
-        how = "cut from the mockup (assets/NewOSIpad.png)"
+        im.putdata([(r, g, b, max(0, min(255, (max(r, g, b) - 45) * 255 // 120))) for (r, g, b) in rgb.getdata()])
+        return im, "cut from the mockup (assets/NewOSIpad.png)"
+    # neither the mark nor the design it can be cut from (they are the
+    # owner's artwork and not in git): a plain stand-in, so that a clone
+    # builds -- three staggered bars in the shell's accent colours
+    im = Image.new("RGBA", (96, 96))
+    d = ImageDraw.Draw(im)
+    for i, (x, colour) in enumerate(((24, (96, 165, 250, 255)), (12, (124, 92, 255, 255)), (0, (167, 139, 250, 255)))):
+        d.rounded_rectangle((x, 8 + i * 28, x + 72, 8 + i * 28 + 20), radius=10, fill=colour)
+    return im, "a stand-in (no assets/logo.png, no assets/NewOSIpad.png)"
+
+
+def logo(out):
+    im, how = mark()
     bbox = im.getbbox()
     if bbox:
         im = im.crop(bbox)
@@ -154,13 +162,7 @@ SPLASH_GREET = ["Good morning", "Good afternoon", "Good evening", "Hello"]
 def splash(out):
     from PIL import ImageFont
     font = os.path.join(UI, "build", "lvgl", "scripts", "built_in_font", "Montserrat-Medium.ttf")
-    src = os.path.join(ASSETS, "logo.png")
-    if os.path.exists(src):
-        im = Image.open(src).convert("RGBA")
-    else:
-        rgb = Image.open(os.path.join(ASSETS, "NewOSIpad.png")).convert("RGB").crop((186, 8, 240, 56))
-        im = Image.new("RGBA", rgb.size)
-        im.putdata([(r, g, b, max(0, min(255, (max(r, g, b) - 45) * 255 // 120))) for (r, g, b) in rgb.getdata()])
+    im, _ = mark()
     if im.getbbox():
         im = im.crop(im.getbbox())
     im.thumbnail((112, 112), Image.LANCZOS)

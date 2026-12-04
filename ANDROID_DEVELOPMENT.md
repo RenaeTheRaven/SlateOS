@@ -1552,3 +1552,43 @@ round (`appswitch.sh`).  Raw: `ipad-runs/20261204-blocksize/`.
   32 are not.  The script's boot-time line repeated itself for the third
   image and is not used.
 - Not yet installed on the iPad: the next standalone installation.
+
+### 2026-12-04, afternoon: the 64 KiB image and the fixed kernel on the tablet's flash
+
+Installed through iOS (IOS_MODIFICATIONS.md rows 14-17), started with
+`linux` on iOS and Home; the cable stayed in to watch.
+
+- **The installation found a limit of its own.**  The store went in as
+  before.  The boot files did not: the port's installer writes the new
+  kernel beside the old one, and System has had 10 MiB free since the
+  seed was added.  It stopped at "No space left on device" with a
+  partial `/kernelcache.new`; the old boot files were whole.
+  `ios-standalone.sh boot-install` now clears such a remnant and, when
+  there is no room for two, removes the old `/kernelcache` first (it is
+  Slate OS's file; iOS starts from its own).  Second run: all six files
+  verified by size and SHA-1.
+- **With the cable in and the computer's store up, the tablet takes the
+  computer's store** (`STORE_KIND=auto`), so this start ran from the
+  cable at first: boot completed 45 s after the kernel.  Android was then
+  stopped and started with `STORE_KIND=flash`:
+  - the flash mapped in 5.9 s, 0 bus failures;
+  - `system.sfs`, `data-seed.sfs` and `ramdisk.img` read through the
+    flash reader are **byte for byte the pack** (SHA-256);
+  - boot completed 47 s after Android's init, 87 MiB of the image read;
+  - Wi-Fi on, the gateway answers; the bus's daily one-word-late buffer
+    at 1.7 s, realigned.
+- **Application switching from the flash**: 76 s and 74 s for the round
+  that took 128-142 s on the flash yesterday (128 KiB blocks, the image
+  cached twice); 212 and 169 MiB read from the image; some task waiting
+  for memory 22-26 s.  The same as over the cable.  A first run of 159 s
+  is not counted: I had just read the whole image through the page cache
+  to check its hash, and the copy was in the way.
+- **NewPipe from the flash** (`ipad-runs/20261204-alpha/newpipe-flash-64k-360p-480p.txt`):
+  360p 30.0-30.3 frames a second at 47-54% of the two cores; 480p
+  29.9-30.1 at 64-65%; no audio underrun in any window.
+- One entry in the crash log, and it is the test's: `uiautomator dump`
+  run from a root shell without `EXTERNAL_STORAGE` dies in its own
+  static initialiser.  No application and no service crashed.
+- **Not yet seen with this installation**: a start with the cable out
+  (the owner's tap, then Home), which is what selects the flash without
+  help; battery use, sleep and wake with the cable out.
