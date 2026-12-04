@@ -1,0 +1,1554 @@
+# Slate OS — Android edition (experimental)
+
+Android 8.1 (Go) for the iPad 2 Wi-Fi (K93AP), on Cascadia's own kernel and
+boot chain.  This file is the handover: what was decided and why, what has
+been verified on the iPad, what has not, and the exact next steps.
+
+Branch `android-experimental`, worktree `/mnt/development/Project-Cascadia-android`.
+The Linux edition (`main`, `/mnt/development/Project-Cascadia`) is not touched
+by any of it: its sources, its build directory and its boot bundle are its own.
+
+Companion documents: [BUILD_INSTRUCTIONS.md](BUILD_INSTRUCTIONS.md),
+[HARDWARE_SUPPORT.md](HARDWARE_SUPPORT.md),
+[STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md),
+[APP_COMPATIBILITY.md](APP_COMPATIBILITY.md),
+[INSTALL.md](INSTALL.md) (installing Alpha 0.1),
+[RECOVERY.md](RECOVERY.md) (the way back from every step),
+[VIDEO_ACCELERATION.md](VIDEO_ACCELERATION.md) (the hardware video decoder: investigated, not driven),
+[IOS_MODIFICATIONS.md](IOS_MODIFICATIONS.md) (what was changed on the owner's iPad).
+
+**Status words used here.**  *Verified* = seen on the physical iPad, with the
+date.  *Emulator* = seen under QEMU (`android/qemu/`), which says nothing
+about the iPad's own drivers or speed.  *Built* = compiles / produced, not
+yet run.  *Designed* =
+written down only.
+
+## 1. Architecture decisions
+
+### 1.1 Android 8.1 (Go), not 9 or 10
+
+| | 8.1 (API 27) | 9 (API 28) | 10 Go (API 29) |
+|---|---|---|---|
+| SurfaceFlinger without a GLES 2 driver | no: GLES 2 only, SwiftShader (a JIT rasteriser) composites every frame.  **This row said "yes, GLES 1.x / PixelFlinger" until 2026-12-03 and was wrong**: the 1.x render engine went with 8.0 (log, 2026-12-03) | no, same | no, same |
+| External storage on a mainline kernel | **FUSE `sdcard` daemon** still in the tree | needs `sdcardfs` (not in mainline; a port to 6.12 is a project of its own) | same |
+| RAM floor Google shipped it on | 512 MB (Go was introduced for this) | 512 MB, tighter | 1 GB in practice |
+| Kernel pieces missing from mainline 6.12 | ashmem (ported here) | ashmem, sdcardfs | ashmem, sdcardfs |
+
+The iPad has 468 MB usable and, today, no GLES 2 driver for Android (the
+Linux edition's Mesa driver for the SGX543 is a later phase).  One of the
+two reasons 8.1 was chosen -- composition without SwiftShader -- turned
+out not to exist; the others stand (FUSE storage on a mainline kernel, the
+512 MB Go profile), and 8.1 with SwiftShader is what runs in the emulator.
+What SwiftShader costs on a 1 GHz Cortex-A9 is the open question the first
+boot on the iPad answers.  This is a decision
+from the sources, not from measurements of 9 and 10 on the iPad: neither
+has been built.  API 27 still covers current F-Droid (minSdk 23) and Aurora
+Store (minSdk 21) clients.
+
+AOSP `android-8.1.0_r81`, product `slate_k93-userdebug`
+(`android/device/slate/k93`), `go_defaults_512.mk`.
+
+### 1.2 Android runs beside the boot's own Linux, not instead of it
+
+The kernel boots Cascadia's initramfs exactly as the Linux edition does:
+stage 1 (USB gadget, usb0 at 10.55.0.2), stage 2 (ssh, the digitizer's
+firmware through `z2-boot`).  Then `slate-android` (`android/target/`)
+mounts `/system` and `/data`, sets up zram and starts Android's `/init` as
+PID 1 of its own PID and mount namespaces, chroot-ed into a tmpfs holding
+Android's ramdisk.
+
+Why: the digitizer needs `z2-boot` (userspace) before it produces events;
+ssh into the outer Linux keeps working whatever Android does, which is the
+only debugging channel there is (no UART on the bench, adb only once
+Android is up); and Android's reboot inside a PID namespace cannot take the
+machine down by accident.  Cost: a few MB for busybox and dropbear.
+
+Not `pivot_root`: the boot's root is the initramfs (rootfs), which the
+kernel refuses to pivot away from.  `chroot` into a tmpfs mount is enough.
+
+The network namespace is shared: Android manages `wlan0` itself (Wi-Fi in
+Settings, as on any tablet).  netd replaces the routing rules, so
+`slate-android` puts the cable's subnet into the `local` routing table,
+which is consulted before netd's rules and never flushed -- otherwise ssh
+and the store would lose their route once Wi-Fi becomes the default
+network.
+
+### 1.3 SELinux permissive, with the real policy
+
+Android 8.1's init, servicemanager and property service all abort without
+SELinux; init refuses to start a service whose executable has no domain.
+So the kernel has SELinux and Android loads its policy, permissive
+(`androidboot.selinux=permissive`, a userdebug build).  Consequence for
+storage: `/system` and `/data` must be filesystems that carry labels --
+SquashFS and ext4 images on loop devices -- not bare NFS directories
+(every file on NFS would have one label, and init would start nothing).
+
+### 1.4 Graphics: no GL on the way to the screen
+
+- **The screen is put together on the CPU, without GL**:
+  `hwcomposer.k93` (`android/device/slate/k93/hwcomposer/`), an HWC 1.4
+  that takes every 32-bit RGB layer as an overlay and copies or blends it
+  (NEON) into a buffer, then onto `/dev/graphics/fb0` (the kernel's
+  simplefb, 1024x768, B G R x).  SurfaceFlinger draws nothing itself.
+  `frameworks/native` patch 0002 gives the composer what
+  `gralloc.default`'s handle lacks (width, stride, format).  Scaled,
+  rotated and plane-alpha layers go through a scalar path; a layer it
+  cannot draw at all falls back to SurfaceFlinger's GL and is blended in
+  at its place.
+- **Video stays off GL too.**  `gralloc.default` allocates YV12
+  (`hardware/libhardware` patch 0001), which is what the software
+  decoders render into; the composer converts it to RGB and scales it to
+  its place, a source row at a time (NEON; nearest neighbour; BT.601
+  limited range whatever the stream says, since HWC 1 does not pass the
+  colour space).  It does not clear under an opaque layer, and it does
+  not read again a window that has not changed and was transparent over
+  the part being redrawn (the player's window over the video).
+- **Why** (the iPad, 2026-12-03): composition through SwiftShader cost
+  9.5 s of CPU per frame of the home screen on the Cortex-A9; through the
+  composer, 15-20 ms.  The emulator's figures for SwiftShader ("most of a
+  core while anything animates") said nothing about the A9.
+- SwiftShader (GLES 2 on the CPU) is still in the image: SurfaceFlinger
+  will not start without a GLES 2 context, the fallback above uses it,
+  and **screenshots are rendered with it** (`captureScreen`): 11 s of
+  CPU each.  So `ro.slate.no_screenshots` (`frameworks/base` patch 0005)
+  turns off task snapshots and the screenshot under a rotation; Recents
+  shows cards without pictures.
+- Vsync is the composer's thread and a clock, `ro.slate.hwc.fps`
+  (default 30; `debug.slate.hwc.fps` to try another).  8.1's HWC1
+  SurfaceFlinger never started its vsync model (`frameworks/native`
+  patch 0003): without that patch every frame waits a second.
+- Applications: Skia on the CPU.  `ro.slate.sw_render=true` makes
+  `ThreadedRenderer.isAvailable()` false (`frameworks/base` patch 0001),
+  as on the emulator without a GPU.  Measured on the iPad: about 16 ms
+  for a frame of Settings' list.
+- An application that asks for GL itself (games, video surfaces,
+  browsers' own engines) loads SwiftShader: GLES 2, correct, and on this
+  CPU **seconds per frame** -- such applications install and start but
+  are not usable until there is a GPU driver (Phase 5).  `ro.slate.egl` /
+  `ro.slate.app_egl` choose the driver for the system and for
+  applications (`frameworks/native` patch 0001).
+- Animations are off by default (overlay of SettingsProvider's defaults,
+  `frameworks/base` patch 0004); the launcher is Launcher3Go without its
+  search box, spring physics and generated icon shadows
+  (`packages/apps/Launcher3` patch 0001); the wallpaper is a black square.
+- `debug.slate.hwc=0` before SurfaceFlinger starts gives the old path
+  back (framebuffer HAL + SwiftShader); `debug.slate.hwc.gles=1` keeps
+  the composer and leaves every layer to GL.  `dumpsys SurfaceFlinger`
+  prints the composer's frame counters.
+
+The composer redraws only what changed when the layer list is the same as
+the frame before (`surfaceDamage`; `frameworks/native` patch 0004 makes
+windows drawn in software report the rectangle they locked).
+`debug.slate.hwc.full=1` redraws everything.
+
+Not built: a `captureScreen` that copies what the composer already holds.
+
+**The GPU: for applications, not for the screen** (2026-12-03).  The
+Android edition's kernel has the Linux edition's driver
+(`CONFIG_DRM_APPLE_SGX`, `/dev/dri/renderD128`), and the port's Mesa
+driver now builds for Android (`android/gpu`, bionic, API 27).  The
+decision was what to connect it to.  Mesa's Android platform wants window
+buffers it can import as dma-bufs; ours are `gralloc.default`'s ashmem,
+which the CPU composer reads.  Replacing gralloc and the composer under a
+system that plays video was the risk not taken: instead Mesa's EGL renders
+a window into an image of the driver's own and copies it into the window's
+buffer at `eglSwapBuffers`.  Gralloc, the composer and video are exactly as
+they were; an application that asks for GL gets the GPU
+(`ro.slate.app_egl=mesa`), and SwiftShader if the driver's data is not
+mounted or `persist.slate.app_egl=swiftshader` says so.  The copy costs
+13 ms a frame for the whole screen (the GPU's memory is write-combined:
+slow to read); a game that took 5 s a frame took 45 ms.  Since image 28
+a thread does the copy while the application draws its next frame: 35 ms,
+28 frames a second (`debug.slate.egl.sync=1` puts it back in the swap).  The next steps,
+in order of what they buy: a cached mapping of render targets in the
+kernel driver (most of the 13 ms); gralloc buffers from the render node,
+so that nothing is copied and the composer can show a full-screen game's
+buffer as it is; `EGLImage`s from gralloc buffers.  Details:
+`android/gpu/README.md`.
+
+### 1.5 No AI, no AURA
+
+By instruction: the Android edition carries no assistant, no speech
+recognition or synthesis engine (PicoTts is left out of the product), no
+Groq or ElevenLabs integration.  AURA stays in the Linux edition only.
+
+### 1.6 Storage: images, wherever they live
+
+`/system` = `system.sfs` (SquashFS, lz4hc), `/data` = `data.img` (ext4),
+both from "the store".  Today the store is a directory on the computer,
+on the USB cable: the two images as network block devices (NBD), the
+plain files over NFS.  (Until 2026-12-03 the images were files over NFS
+through loop devices; that loses writes when memory is short --
+STORAGE_ARCHITECTURE.md 2.)  The requirement is that the
+tablet works with the computer off; that needs local persistent storage,
+which this iPad does not give Linux today.  See
+[STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md) -- this is the largest
+open problem.
+
+### 1.7 Security: what this build is and is not
+
+Stated plainly, because an application ecosystem invites real accounts:
+
+- **Android 8.1, security patch level 2017-12-05** (what the build
+  reports).  The platform, its media codecs and its WebView (Chromium 61)
+  carry years of published vulnerabilities.  Treat web content and media
+  from unknown sources as able to compromise the tablet.
+- **SELinux is permissive** (1.3).  Android's second wall between
+  applications and the system only logs.  The first wall -- separate Unix
+  users per application, permissions, the INTERNET permission enforced by
+  the kernel (patch 0009) -- is in force and was tested.
+- **userdebug with adb over TCP 5555**, unauthenticated, root available
+  (`adb root`).  On the cable that is the development link.  A firewall
+  rule installed at boot (`slate-adb-fence.sh`) answers adb only on the
+  loopback and the development link and drops it elsewhere, Wi-Fi
+  included (emulator: dropped on an unlisted interface, answered on the
+  listed one).  It does not survive a restart of netd.
+- The outer Linux has a root ssh server (key only) on the same addresses.
+- No verified boot, no encryption of `data.img` (it is a file on
+  the computer: whoever reads that disk reads the tablet's data).  Private
+  (adoptable) volumes are encrypted, with the key in `data.img`.
+- Applications: only from F-Droid's signed repository or from Google Play
+  through Aurora Store, both of which verify what they download; Android
+  verifies each APK's signature at install.  Nothing was sideloaded from
+  an APK mirror, nothing paid or DRM-protected was touched, no signature
+  spoofing (so no microG) -- that would be a deliberate hole and is the
+  owner's decision.
+- Nothing in the image phones home: no Google services, no AI, no
+  telemetry of this project's.
+
+Consequence: fine as an experiment and for open-source applications with
+no account behind them; **not** a device to type a banking password into.
+
+### 1.8 Hardware video decoding: investigated, not built
+
+**What the A5 has** (Apple's device tree for K93AP, iOS 8.4.1, and the
+names in that kernel -- read on the computer, nothing run):
+
+| block | device tree | iOS's driver |
+|---|---|---|
+| video decoder | `vxd`: `vxd,s5l8940x` / `vxd,s5l8920x`, 1 MB of registers, interrupt 50, clock 297, power gate 94, `vxd-version = 2`, `h264-playback-level = 41` (H.264 level 4.1: 1080p30) | `AppleVXD390` -- an Imagination PowerVR **VXD390**; H.264 and MPEG-4 (its error strings name both) |
+| video encoder | `vxe,s5l8940x`, interrupt 48, power gate 96 | (an Imagination VXE) |
+| scalers, JPEG | `scaler0/1`, `jpeg` (power gate 101) | `AppleJPEGDriver`, the M2 scaler |
+| their IOMMU | `dart,s5l8940x` (`dart-nrt`), 4 KB pages, interrupt 117 | |
+
+The port's kernel has a driver for none of these.  The camera's ISP, which
+sits behind an IOMMU of the same family and runs Apple's firmware on its
+own CPU, is the nearest thing it has (`apple-h4isp.c`), and shows the
+shape: power gate and clocks through the PMGR driver, the DART, firmware
+taken from the owner's own IPSW.
+
+**What a decoder needs, bottom to top:**
+
+1. *Power, clock, reset, IOMMU* for the block: known ground in this port.
+2. *The firmware.*  A VXD is not a register-programmed decoder: it has an
+   embedded processor that runs firmware and takes messages.  Apple's is
+   inside the `AppleVXD390` kext in the kernelcache -- Apple's, so it
+   would be extracted from the owner's IPSW like the GPU's microkernel
+   and never distributed.
+3. *The message protocol and the bitstream side.*  The same IP family
+   (Imagination's "MSVDX": VXD370/375/385/390) was shipped by Intel in the
+   Poulsbo and Medfield chipsets with open kernel and VA-API drivers
+   (`psb_msvdx` in Intel's kernel trees, the `psb-video` VA driver).
+   Those are the published description of how such a core is driven --
+   *from memory, not checked against the sources in this session* -- but
+   they drive Intel's firmware, and whether Apple's speaks the same
+   messages is unknown until the kext is read.  That reading (as was done
+   for the GPU and the ISP) is the bulk of the work.
+4. *A kernel interface*: a V4L2 decoder (stateless if the firmware wants
+   parsed slice headers, as the MSVDX drivers do).
+5. *Android*: an OMX component for 8.1's `media.codec` on top of V4L2,
+   listed in `media_codecs.xml` ahead of `OMX.google.h264.decoder`, which
+   stays as the fallback; its output (NV12 or the like) as a layer the
+   composer converts -- today's composer takes YV12, and the conversion is
+   5 ms a frame.
+
+**What it would buy.**  Software decoding is the limit of video here:
+at 480p the decoder takes 0.72 s of CPU per second, at 720p60 the film
+runs at 9 frames a second.  720p30 itself, the target, measured with a
+local file (H.264 High, 2.5 Mbit/s): 15.9 of its 30 frames a second, the
+decoder taking 1.31 s of CPU per second and the tablet 94% busy -- about
+half of what is needed, with sound intact
+(`ipad-runs/20261203-perf/h264-720p30-local.txt`).  The hardware is specified for 1080p30.  So
+720p30 and above depend on this, and nothing else in the system does.
+
+**Why it is not started.**  It is the GPU and ISP projects again in size
+-- weeks of reverse engineering before a first decoded frame -- and
+nothing short of a decoded frame can be verified.  The other priorities
+of this phase each had something verifiable within reach.  Existing
+public work on Apple's VXD specifically: none found in this tree's
+research notes; not searched for on the network in this session.
+
+## 2. Where things are
+
+| | |
+|---|---|
+| AOSP source + out | `/mnt/development/SlateAndroid/aosp` (39 GB source; not in git) |
+| ccache | `/mnt/development/SlateAndroid/ccache` |
+| the store | `/mnt/development/SlateAndroid/store` (`system.sfs`, `ramdisk.img`, `data.img`) |
+| build logs | `/mnt/development/SlateAndroid/*.log` |
+| Linux-edition state backup taken before the first Android boot | `/mnt/development/SlateAndroid/private/linux-state-20261202.tar.gz` (holds Wi-Fi keys: mode 600, never commit) |
+| device tree, patches, scripts, launcher | `android/` in this worktree |
+| kernel fragment, ashmem | `devices/a5/config/android.config`, `devices/a5/patches/files/drivers/android/`, `patches/tree/0008-android-ashmem.patch` |
+| kernel build tree (a copy, so the Linux edition's is untouched) | `devices/a5/build/linux` in this worktree |
+| boot bundle | `devices/a5/output/` in this worktree |
+
+## 3. Log
+
+See the sections below; newest last.
+
+### 2026-12-02
+
+- Repository inspected; architecture chosen (above).
+- AOSP 8.1 synced (shallow, 39 GB).  Build container `slate-android-build`
+  (Ubuntu 18.04, OpenJDK 8 with TLS 1.0/1.1 re-enabled for Jack).
+- Kernel: `config/android.config` + ashmem port.  **Built.**
+- Store: unfs3 in docker on 10.55.0.1:12049.  **Verified** from the iPad
+  (Linux edition's kernel) over the cable: 48 MB written at 5.4 MB/s, read
+  back at 7.3 MB/s.
+- `CASCADIA_EDITION=android ./cascadia k93 build`: bundle **built**
+  (autostart off for the first boots).
+- **First flash attempt did not happen.**  The iPad was running the Linux
+  edition; I saved its state (`private/linux-state-20261202.tar.gz`) and
+  rebooted it to iOS to kDFU the Android bundle.  iOS came back
+  **un-jailbroken**: this iPad's jailbreak is Carbon, semi-untethered
+  (`devices/a5/docs/k93-ios935-notes.md`), and someone has to tap
+  "Jailbreak" in Carbon on the glass after every reboot.  ssh to iOS is
+  refused until then, so nothing can be sent to the iPad from the computer.
+  That reboot was my mistake (the note was there to be read first).  The
+  iPad is in stock iOS, on charge, unchanged.  **Nothing of the Android
+  edition has run on the iPad yet.**
+- While the iPad waits: an emulated ARMv7 machine (`android/qemu/`), same
+  Android image, same initramfs and launcher, kernel from the same source
+  with the same `config/android.config`.  Everything seen there is marked
+  *emulator* in these documents, never *verified*.
+- `slate-android` takes block devices as well as image files
+  (`STORE_KIND=none`, `SYSTEM_SRC`/`DATA_SRC`/`RAMDISK_SRC`).
+- `android/apps/fdroid-fetch.py`: applications from F-Droid's repository,
+  newest release that fits ARMv7 + API 27, each checked against the SHA-256
+  in F-Droid's signed index (the index's certificate against F-Droid's
+  published fingerprint).  20 fetched to `/mnt/development/SlateAndroid/apks`.
+- `android/scripts/ios-probe.sh`: read-only questions to iOS about the
+  flash (PPN or raw) and free space, for the storage decision.
+- **AOSP 8.1 builds** (`slate_k93-userdebug`, `system.img` SquashFS 257 MB
+  with fonts and codecs).  Two things stood in the way: Jack's TLS (above)
+  and host ART on a 7.0 kernel (`android/patches/art/0001-*`,
+  BUILD_INSTRUCTIONS.md).
+- **Emulator: Android boots to the launcher.**  `sys.boot_completed=1`,
+  Launcher3 on the 1024x768 framebuffer with status and navigation bars,
+  drawn by Skia on the CPU and composited through the framebuffer HAL
+  (by SwiftShader -- this entry said PixelFlinger; see 2026-12-03); adb over TCP works.  Screenshot:
+  `/mnt/development/SlateAndroid/shots/emulator-01-first-launcher.png`.
+  What it took, each of which the iPad would have hit as well:
+  - `slate-android` could not find `chroot` under `env -i` with Android's
+    PATH.
+  - Nothing queued init's `nonencrypted` trigger (that is `mount_all`'s
+    doing, and nothing is mounted by init here): zygote and all of class
+    main never started.  `init.k93.rc` sets `ro.crypto.state=unsupported`
+    and triggers it.
+  - The product inherited `core_minimal` only: no libRS (zygote aborts
+    preloading public libraries), no libcompiler_rt, no fonts, no key maps,
+    no software codecs, no DefaultContainerService.  Now `core_base` plus
+    what AOSP's generic tablet inherits beside its app list.
+  - **A chroot is not enough for zygote.**  zygote unshares its mount
+    namespace; descriptors it opened before that then lie outside its root,
+    the kernel names them from the outer namespace's root
+    (`/android/system/framework/...`), and zygote's descriptor whitelist
+    refuses to fork system_server ("Unable to construct file descriptor
+    table").  The launcher now moves Android's root onto `/` inside the
+    namespace before the chroot (switch_root's method), so both names agree.
+  - `config.disable_vrmanager=true` (set to save RAM) crashes SystemUI in
+    8.1: the status bar registers with the VR manager unconditionally.
+  - Emulator only: the generic ARM defconfig has suspend, and Android
+    suspended the machine for good ten minutes after boot.  The emulator's
+    kernel now has no suspend, like the iPad's.
+
+### 2026-12-03
+
+- **Emulator: a genuine third-party APK installs and runs.**  F-Droid 2.0.3
+  (the current client, Jetpack Compose) from f-droid.org, `adb install`,
+  launched, usable.
+- **Emulator: the app store works end to end.**  Inside F-Droid, by touch
+  input only: repository index fetched over HTTPS (5080 packages), an app
+  page opened, Install, Android's own "install unknown apps" consent in
+  Settings, the system installer's confirmation -- and
+  `pm list packages -i` says `app.local1st.files installer=org.fdroid.fdroid`.
+  The installed app opens from the store.  Screenshots
+  `shots/emulator-02..05-*.png`.
+- Emulated storage works: 8.1's FUSE `sdcard` daemon on the 6.12 kernel,
+  `/sdcard` readable and writable.
+- Android manages the emulator's Ethernet itself (EthernetService, netd's
+  routing rules, DNS).  On the iPad the same stack will be given wlan0;
+  that part is not exercised by the emulator.
+- Two framework patches, both needed on the iPad as much as here:
+  - `0002`: without xt_qtaguid, NetworkPolicyManagerService never releases
+    its init latch; system_server stalls 30 s at every boot ("system isn't
+    responding").
+  - `0003`: **software rendering and hardware bitmaps.**  Image loaders
+    (Coil, Glide) ask for `Bitmap.Config.HARDWARE` from API 26 on; a
+    software canvas throws on one, and F-Droid crashed on its first app
+    page.  With `ro.slate.sw_render` a request for a hardware bitmap now
+    gets an ordinary ARGB_8888 one.  Without this patch the software path
+    would crash most current apps.
+- Emulator only: Android reports the network as metered (F-Droid asks
+  before each download) because 8.1's EthernetNetworkFactory never adds
+  `NOT_METERED`.  Wi-Fi does; nothing to fix for the iPad.
+- Timings under emulation (TCG, not an A5): boot to `sys.boot_completed`
+  ~127 s first boot, ~77 s second boot.  Not performance figures for the
+  iPad.
+- **Kernel patch 0009, Android's "paranoid network".**  8.1's userspace
+  assumes the kernel refuses AF_INET sockets to processes outside group
+  inet (3003) and lends CAP_NET_RAW / CAP_NET_ADMIN to groups 3004 / 3005.
+  Mainline does neither: applications without the INTERNET permission had
+  network, and wificond could not open its netlink socket.  Ported; tested
+  both ways (`su` with and without the group).
+- **Emulator: Android's Wi-Fi stack associates.**  On a simulated mainline
+  radio (mac80211_hwsim; the access point is a second simulated radio run
+  by the outer Linux, `android/qemu/wifi-ap.sh`): Settings > Wi-Fi by
+  touch, scan lists "SlateTest", password typed on the on-screen keyboard,
+  WPA2-PSK, DHCP lease, "Connected, no Internet" (the test network leads
+  nowhere).  Android's HAL is the `bcmdhd` one talking nl80211 to a driver
+  that is not Broadcom's -- the situation brcmfmac will be in.  The outer
+  Linux keeps its own interface throughout (`NET=wifi`), as usb0 will be
+  on the iPad.  `shots/emulator-06,08-*.png`.
+- **Correction: SurfaceFlinger composes with SwiftShader**, and always
+  did.  8.1's SurfaceFlinger demands GLES 2; PixelFlinger (GLES 1) makes
+  it abort.  `ro.slate.egl` / `ro.slate.app_egl` (frameworks/native 0001)
+  now say so explicitly.  This is the largest open performance risk on
+  the real CPU: every composited frame is a software GLES 2 draw.
+- Framework patch 0003 completed (thumbnails, activity transitions and
+  Recents drew into hardware bitmaps and took system_server down);
+  0004 + overlay: animations off by default, so there are few frames to
+  compose.
+- **Emulator: 24 applications, 24 install, 23 show a window, 0 crash**
+  (APP_COMPATIBILITY.md): F-Droid, Aurora Store, NewPipe, VLC, Firefox
+  (Fennec), Termux, Wikipedia, RetroArch, two GLES 2 games and others.
+- **Emulator: Google Play through Aurora Store.**  Anonymous session, live
+  charts; Facebook Lite, YouTube, Spotify and Subway Surfers downloaded
+  from Play and installed (`installer=com.aurora.store`).  Facebook Lite
+  and Spotify start to their log-in screens, Subway Surfers draws its
+  loading screen, YouTube shows nothing without Google Play Services.
+  `shots/emulator-09..16-*.png`.
+- **The build declared no OpenGL ES** (`reqGlEsVersion=0x0`): Play
+  therefore offered the device none of the above but Facebook Lite, and
+  said "App not supported".  `ro.opengles.version=131072` (what
+  SwiftShader provides) and Play offers Facebook, Messenger, TikTok,
+  Spotify, YouTube, Subway Surfers, Plants vs. Zombies.  A one-line
+  property was the difference between "almost nothing" and "most of the
+  list".
+- `adb shell monkey -p PKG 1` does not start applications on this build
+  (not investigated); use `am start -n $(cmd package resolve-activity
+  --brief -c android.intent.category.LAUNCHER PKG | tail -1)`.
+- adb fenced to the development link by a firewall rule at boot (1.7).
+- **Emulator: applications on a volume that can go away**
+  (STORAGE_ARCHITECTURE.md section 7): the mechanism for cloud-stored
+  applications works; needs dm-crypt and `loop.max_part` in the kernel,
+  both added.
+- **Emulator: cloud-stored applications, with the server pulled**
+  (STORAGE_ARCHITECTURE.md section 8, `android/target/slate-cloud`): an
+  encrypted application volume in an image on NFS; server stopped without
+  warning -> Android stays up, only the application on that volume
+  hangs; the watcher unmounts it and the application is hidden; server
+  back -> mounted, application runs.  No crash, no ANR, filesystem clean.
+- **Memory, emulator, first boot, idle 2.5 min** (MemTotal 442 MB):
+  MemAvailable 132 MB; used PSS 298 MB + kernel 116 MB; zram holding
+  98 MB in 38 MB.  Largest: SystemUI 107 MB, SurfaceFlinger 72 MB (its
+  SwiftShader), system_server 38 MB, launcher 18 MB.  **The 250 MB idle
+  target is not met.**  First cut found: AOSP's default wallpaper, drawn
+  in software, costs SystemUI 76 MB (120 MB with it, 44 MB with a 64x64
+  black one, same restart).  The overlay's default wallpaper is now that
+  black square.  **After it, first boot, idle 2 min:** MemAvailable
+  194 MB; used PSS 222 MB + kernel 98 MB; 40 MB swapped into 25 MB of
+  zram; SurfaceFlinger 50, system_server 42, SystemUI 28, launcher 22,
+  phone 12, keyboard 10 MB.  Userspace is under 250 MB; userspace plus
+  kernel (320 MB) is not.  Still running and removable: phone, contacts,
+  calendar, gallery, clock, their providers.  The largest single item
+  left is SwiftShader inside SurfaceFlinger.
+
+### 2026-12-03, the iPad
+
+Everything below was measured on the physical iPad 2 (kDFU boot from RAM,
+the store over the USB cable; NAND and iOS untouched).  Evidence:
+`/mnt/development/SlateAndroid/ipad-runs/`, panel pictures
+`shots/ipad-*.png`.
+
+- **First boot.**  The Android-edition kernel boots; the store mounts;
+  Android's init, SELinux policy, zygote start.  SurfaceFlinger died with
+  SIGILL every 5 s inside SwiftShader's generated code: the Cortex-A9 has
+  no integer divide instruction, SwiftShader's JIT (Subzero) was told it
+  has.  The emulator is a Cortex-A15, which has one: **an emulator that
+  is a better CPU than the device hides this class of bug.**
+  `external/swiftshader` patch 0001 (asks the CPU; calls four C functions
+  by address otherwise).
+- **Second boot: `sys.boot_completed=1` after 3 minutes, then "System UI
+  isn't responding".**  Looked at before changing anything:
+  235 MB available; zram active (lz4, 320 MB, 35 MB swapped into 10 MB,
+  swappiness 100); 1.6% iowait, the store reading 9.7 MB/s uncached; no
+  dex2oat ran (first-boot package optimisation was not the cause).
+  SurfaceFlinger at 117-172% CPU in every ANR report, 99.86% of its
+  samples in SwiftShader's JIT code (`simpleperf`), **9.5 s of CPU per
+  composed frame of the home screen** (0 when idle).  Everything that
+  waits for a frame missed its deadline: SystemUI's service start,
+  BackgroundDexOptService's bind, a broadcast to the clock.
+- **`hwcomposer.k93`** (1.4): composition on the CPU without GL.  Boot to
+  the launcher in about 40 s; **15-20 ms of SurfaceFlinger per frame**
+  (compose 8-16 ms + copy to the panel 5-6 ms), 0 idle; no ANR.
+- **Vsync never arrived** (`frameworks/native` patch 0003): after the
+  composer, a fling in Settings still drew 1-6 frames.  The log had
+  "Timed out waiting for hw vsync; faking it" 55 times: 8.1's HWC1
+  SurfaceFlinger never starts DispSync's thread.  With it: 19-33 frames
+  per fling, Settings 16-23 ms of its own CPU per frame, cold start of
+  Settings 1.3 s (4.6 s before).  This was true in the emulator as well
+  and nobody could have seen it there.
+- **30 or 60 Hz** (`debug.slate.hwc.fps`), same flings: 60 Hz draws
+  about a third more frames (30-36 against 23-33) at the same cost per
+  frame (SurfaceFlinger 14-15 ms, Settings 14-18 ms), so about a third
+  more CPU for the same gesture, with both cores near full.  30 is the
+  default: steady, and it leaves a core's worth of time for the
+  application.
+- **Screenshots**: `screencap` took 10 s and 11.2 s of SurfaceFlinger's
+  CPU (GL, whatever the composer is).  `ro.slate.no_screenshots`: Home
+  from Settings 210 ms of SurfaceFlinger, Recents 300 ms; Recents shows
+  the cards without pictures.
+- **The launcher without decoration** (`packages/apps/Launcher3` patch
+  0001): pulling up the list of applications cost the launcher 131 ms of
+  Skia per frame with its full-screen gradient, 36 ms with a plain
+  colour.  No search box, no spring physics, no generated icon shadows.
+- Idle at the launcher: 1% CPU over 10 s (both cores), SurfaceFlinger 0.
+- Android reads the battery gauge, wrote the backlight, opened the sound
+  card, lists the touchscreen and the buttons (HARDWARE_SUPPORT.md).
+  (At that hour: no finger on the screen yet, no Wi-Fi, no sound, no APK.)
+- `store.sh images` after a failed build publishes the previous image
+  without saying so (it happened twice today): check `build.sh`'s exit
+  status before it.
+- **The owner's test:** touch, the launcher and the interface work;
+  Wi-Fi joined from Settings; "slightly sluggish but usable".  Then from
+  here: Android's network is VALIDATED over `wlan0` (ping by address and
+  by name); three notes played through Android's audio path, and the
+  owner heard them.
+- **A genuine APK on the iPad:** F-Droid 2.0.3, Fossify Music Player and
+  Fossify Notes installed with `adb install` over the cable and started
+  (`apptest.sh`, `TARGET=ipad`); F-Droid fetches its repositories over
+  Wi-Fi (`shots/ipad-07-fdroid.png`).
+- **"Launcher3 keeps stopping"** -- caused here, an hour earlier.  The
+  log: the same `ClassNotFoundException:
+  com.android.launcher3.graphics.FixedScaleDrawable` on the
+  launcher-loader thread every time, the first one seconds after F-Droid
+  was installed.  No low-memory kill in the event log, no frame with a GL
+  layer, nothing from the composer.  The launcher patch had set
+  `LEGACY_ICON_TREATMENT=false`; the flag is a compile-time constant, so
+  the class's only use in code became dead, ProGuard removed it, and
+  `adaptive_icon_drawable_wrapper.xml` -- inflated for every application
+  that targets API 26 or later, whatever the flag -- still names it.  The
+  preinstalled applications' icons were already in the launcher's cache,
+  so nothing showed until an application was installed.  Fixed by
+  leaving that flag as upstream has it and a ProGuard keep rule; checked
+  by comparing every class named in the built APK's XML with the classes
+  in its dex (58 named, 58 present), and by installing a third
+  application with the launcher running (same pid afterwards, 0
+  crashes).  **Changing a compile-time flag in a ProGuarded application
+  needs that check; a launcher that starts proves nothing about the
+  first application installed.**  The milestone saved before this
+  (`ipad-usable-20261203`) has the bug; `ipad-apps-20261203` does not.
+- **Partial redraws** (composer 1.5; `frameworks/native` patch 0004 and
+  the damage part of 0002).  8.1 reports "everything changed" for every
+  window drawn in software; the patch reports the rectangle the
+  application locked (the rest of the buffer is copied from the previous
+  one by `Surface::lock` itself), and SurfaceFlinger falls back to
+  "everything" whenever a buffer is not the direct successor of the last
+  one it latched.  The composer redraws the bounding box of the changed
+  parts when the layer list is unchanged.  On the iPad: a blink of the
+  text cursor or a typed letter is composed in 0.04-0.08 ms (15-20 ms
+  before); over a session of Settings, search and typing 130 of 190
+  frames were partial and the mean frame covered 63% of the screen.
+  A scroll still changes the whole window.  **Checked against an
+  independent rendering:** after those partial frames the framebuffer
+  equals `screencap`'s picture (SurfaceFlinger's own GL composition of the
+  same layers) pixel for pixel, on the search screen with the keyboard and
+  on the list of applications (`ipad-runs/20261203-partial/`).
+- **Video** (the composer's YV12 path, above).  Built-in player, local
+  clips made with ffmpeg: H.264 360p and 480p and VP9 360p at 30 frames a
+  second.  Colour bars on the panel against ffmpeg's own rendering of the
+  same frame: 99.4% of the pixels within 2/255, the rest one column off at
+  bar edges.  A paused full-screen frame under the player's dimmed
+  controls against `screencap` (SurfaceFlinger's GL, which samples the
+  YV12 itself): 99% within 4/255.
+- **YouTube** in NewPipe 0.29.3 (F-Droid, checksum verified), Blender's
+  Big Buck Bunny, over Wi-Fi.  The decoder is `OMX.google.h264.decoder`
+  (and `OMX.google.aac.decoder`), read from the resource manager and the
+  codec process's threads; NewPipe asks for MPEG-4 by default, so no VP9
+  or AV1 is involved.  30 s windows, frames counted by the composer,
+  underruns by AudioFlinger (`ipad-runs/20261203-video/`):
+
+  | stream | where | frames/s shown | both cores busy | audio underruns |
+  |---|---|---|---|---|
+  | 240p | embedded (640x360) | 30.0 | 40% | 0 |
+  | 360p | embedded | 29.9 | 52% | 0 |
+  | 480p | embedded | 30.0 | 71% | 0 |
+  | 360p | full screen (1024x576) | 29.9 | 61% | 0 |
+  | 480p | full screen | 29.8 | 78% (87% before the two savings above) | 0 |
+  | 720p60 (NewPipe's default) | embedded | about 9 | 94% | 4 s of gaps in 37 s |
+
+  Per second of 480p full screen: decoder 0.72 s of CPU, SurfaceFlinger
+  0.38 s (0.50 s before), NewPipe 0.31 s.  The decoder is the limit; the
+  composer's share is 6.5 ms + 3.7 ms a frame.  Any translucent window
+  over the video (the player's controls, Android's "Viewing full screen"
+  notice) costs a blend of the whole picture per frame: 23 frames a
+  second at 480p while the notice was up.
+- **"No audio in video"** (the owner): the track was there and not
+  silent in the HAL's own signal history; the music stream was at
+  Android's default 5 of 15, -33 dB, against -11 dB for system sounds.
+  Raised to 13: "audio is working".  `ro.config.media_vol_default=11` for
+  a new /data.  The volume buttons are in the kernel's `gpio-keys` with a
+  key layout; nobody has pressed one under Android yet.
+- **The A5's hardware decoder**: Apple's device tree has `vxd`, `vxe`,
+  `scaler0/1`, `jpeg` and `dart-nrt`; the port's kernel has a driver for
+  none of them (`/dev/video0/1` are the cameras).  Not started.  The
+  scaler would be the smaller piece, but colour conversion and scaling
+  now cost 5 ms a frame on the CPU, so it would buy little; the decoder is
+  where the time goes, and it needs iOS's driver reverse-engineered.
+- Not measured: lip-sync as a number (frame rate and underruns are; the
+  owner watched), rotated video, headphones, anything through a browser.
+
+### 2026-12-03, the GPU
+
+- **Mesa for Android.**  `android/gpu/build.sh`: NDK r27c, Mesa 26.1.8 at
+  the Linux edition's pin with its driver, `-Dplatforms=android
+  -Dplatform-sdk-version=27 -Dandroid-stub=true`, libdrm from Meson's wrap.
+  Three things Android 8.1 needed (`android/gpu/patches`): no
+  `atrace_init()` in its libcutils; **emulated TLS** -- before API 29 a
+  thread-local variable is reached through `__emutls_get_address()`, each
+  library links its own copy with its own storage, and libGLESv2 read a
+  dispatch table that libgallium had never set there (every `gl` call a
+  no-op, `GL_RENDERER (null)`).  Exporting the function from libgallium
+  was not enough: an executable's own copy is found first.  Every
+  reference in Mesa now goes through `--wrap` to one function that only
+  libgallium defines.
+- **Verified on the iPad, as Android processes** (`adb shell`): `glclear`,
+  `gltri`, `glfs` (40 fragment shaders), `gltex`, `glblend`, `gldepth`,
+  `glstencil`, `glcull`, `glvtx`, `glmip` -- every case right, each read
+  back from the GPU.  `glspeed`: 100 draws in 4.2 ms.  `slate-readback`
+  (1024x768): render 3.4 ms, read back 13.0 ms.
+- **A real application.**  Shattered Pixel Dungeon (F-Droid, version code
+  932, libGDX, GLES 2), title screen, 10 s windows:
+
+  | GL | frames a second | application CPU per second | SurfaceFlinger | both cores busy |
+  |---|---|---|---|---|
+  | SwiftShader | 0.2 | 1.80 s | -- | 97% |
+  | the GPU | 22.5, 23.1, 22.2, 21.8 (four runs) | 0.55 s | 0.31 s | 54-57% |
+
+  The picture is the same (`ipad-runs/20261203-gpu/spd-*.png`); touch
+  reaches the game (hero selection).  Not played further than that.
+- **In the image** (build 26): the libraries in `/vendor/lib`, the pack
+  bound at `/vendor/etc/sgx2d` from the store by `slate-android`, the
+  loader's fallback.  Tried on the iPad: default (GPU), the pack hidden
+  (SwiftShader, with a line in the log), `persist.slate.app_egl=
+  swiftshader` (SwiftShader).  YouTube in NewPipe after it: 360p, 30.4
+  frames a second, 54% busy, no underruns -- as before.
+- **360p by default**: NewPipe opens a film at 720p60 unless told
+  otherwise (3.8 frames a second here).  Settings > Video and audio >
+  Default resolution > 360p, and the same for the pop-up player; 480p is
+  two taps away in the player.  It is the application's setting, in
+  /data: a new /data needs it again.
+- Google Play through Aurora Store 4.8.4 on the iPad itself: an anonymous
+  session works and Play offers YouTube 20.26.40.  Its installation
+  stopped at "Failed to verify downloaded files"; not yet looked into.
+- `android/scripts/ui.sh`: taps by what is written on the screen
+  (uiautomator), for tests that go through an application's interface.
+
+### 2026-12-03, lost writes, and the store on block devices
+
+- **A data-integrity fault in the store, found and repaired.**  Aurora
+  Store's "Failed to verify downloaded files" (YouTube, then Subway
+  Surfers three times) was not Aurora's: its SHA check was right.  The
+  images were files over NFS behind loop devices, and on a tablet short of
+  memory that combination drops writes -- the NFS client does not wait for
+  memory in the kernel worker threads the loop driver runs in.  28 write
+  errors and one read error on `/system` in half an hour of a large
+  download.  The whole account, the check of the damage (none left: the
+  file system is consistent, every installed APK is intact) and the
+  measurements are in STORAGE_ARCHITECTURE.md 2.
+- The repair needed no new kernel: NBD was already in it.  `store.sh up`
+  serves `system.sfs` and `data.img` with nbd-server next to unfs3;
+  `slate-android` attaches them and mounts `/dev/nbd0`, `/dev/nbd1`.
+  660 MB written and read back right with applications running; Android
+  starts in 39 s.
+- **What this says about earlier results:** nothing measured before
+  depends on it (frame rates, the GPU tests), but any "an application
+  crashed once" from the hours before could have been a page of `/system`
+  that failed to read.  The one read error in the log was at uptime
+  14717 s.
+- Image build 27: the GPU's EGL with 5-6-5 configs (Plants vs. Zombies
+  asked for exactly that).
+- The backlight is Android's after all: the lights HAL was running and the
+  earlier "the setting does not reach it" was a reading taken while the
+  screen was dimmed.  Setting 102/255 gives 818/2047; Android's sleep
+  gives 0 and the composer stops; wake restores both.  The events were
+  injected over adb; the power key itself is still unpressed.
+- A mistake of mine worth recording: a shell here-document inside another
+  ended the outer one early and left a retry loop running on the
+  computer for a minute.  Edits of that size go through a script file.
+- **Subway Surfers** (3.72.10, from Play through Aurora, first attempt
+  after the repair).  Unity 2022.3 on the GPU: the splash and the loading
+  screen come up in full colour, in portrait (Android turns the display
+  itself; the composer follows).  It does not reach its menu: memory.
+
+  | minutes after start | loading bar | the game holds | system |
+  |---|---|---|---|
+  | 1.5 | 20% | 149 MB (PSS) | 167 MB available |
+  | 3 | 42% | 277 MB (PSS) | 85 MB available; cached applications being killed |
+  | 4.5 | 83% | -- | 7 MB of swap left |
+  | 6 | 93% | 74 MB resident + 233 MB in zram | swap full; load 24 |
+  | 7.5 | 93% | the same | no progress |
+
+- **zRAM, from that measurement.**  With the game at its largest zram held
+  289 MB of pages in 121 MB (2.4 to 1, lz4 -- the only algorithm in this
+  kernel).  320 MB of swap is therefore 133 MB of RAM when full, a little
+  over a quarter of the tablet.  A larger device was tried once, 512 MB:
+  **the tablet reset about a minute into the game's next start** -- back
+  in iOS, no log left, so whether the size had anything to do with it is
+  not known (the first run, at 320 MB, sat with its swap full for minutes
+  without falling over).  320 MB stays the default.  What the measurement
+  does say: an application that needs 300 MB of its own does not fit in
+  468 MB whatever the swap is called, and the ones that do fit (NewPipe 47
+  MB, VLC 94 MB, a browser 86 MB, a small game 43 MB) leave the swap
+  half empty.  The limit is the RAM, not the setting.
+- **After the reset** (the iPad is in iOS again; starting Linux needs the
+  owner: Carbon, Jailbreak, then `android/scripts/ipad-boot.sh`):
+  - `data.img`: journal replayed by `e2fsck -fy` (free counts only), a
+    copy from before kept in `store-backup/`.
+  - The store's container: connection processes of nbd-server were left
+    as zombies and the look-after loop took them for the server.  Now
+    `--init`, a pid file, and it waits for the cable's address instead of
+    failing to bind.  Tried on the loopback address: both exports, a
+    refused write to `system`, a killed server back in 5 s.
+  - `ipad-boot.sh` follows the kernel's log from the computer
+    (`ipad-runs/kernel-follow-*.log`), so the next reset leaves its last
+    lines behind.
+  - The boot bundle was rebuilt (10:37) so that the next boot has today's
+    launcher (the GPU pack, the block devices).  **It has not booted
+    yet.**  The one that has is `store-backup/staging-bundle-20261203-
+    0445.bin` and in the `ipad-gpu-20261203` milestone.
+- **Not verified since the store changed** (the reset came first): YouTube
+  in NewPipe on image 27 over NBD.  Nothing in that path changed except
+  where the blocks come from, but it has not been seen.  First thing at
+  the next boot, before a milestone is saved.
+- The copy at `eglSwapBuffers` moved to a thread
+  (`android/gpu/experimental`): written, draws correctly, not measured on
+  a quiet tablet -- so not the default.  Both variants build to the same
+  bytes every time (the default: the library in image 27, rebuilt twice).
+- Hand-taken results on the iPad (three games) are in
+  `android/apps/manual-results.tsv`, apart from apptest.sh's;
+  APP_COMPATIBILITY.md has the Phase 2 list with each application's state and
+  the Google Play Services / Widevine / certification limits.
+- **The reset, looked for in the emulator** (the same kernel source, 468
+  MB, image 27; `qemu-test/20261203-zram/`).  A process holding 330 MB of
+  pages that compress like the game's: at 320 MB of zram the swap fills
+  and everything stays up, as on the iPad the first time; at 512 MB the
+  whole hog goes into swap (443 MB of pages in 196 MB of RAM); with a
+  second hog the 512 MB fill and the kernel's OOM killer kills one, with
+  no oops and Android still running.  **So a full 512 MB zram is not by
+  itself what reset the iPad.**  What the emulator lacks is the iPad's
+  drivers (GPU, Wi-Fi, USB).  One thing found on the way: Android's
+  `init.rc` sets `panic_on_oops=1` and the kernel's command line has
+  `panic=10`, so on the iPad *any* oops in any driver is a reboot into iOS
+  ten seconds later -- which fits what was seen, and names no culprit.
+  `ipad-boot.sh` now sets `panic_on_oops=0` for the sessions it starts
+  (the image's default is left alone), so that the next one is logged and
+  followed instead.
+- **NBD under the same pressure**, emulator (its kernel rebuilt with NBD;
+  `CONFIG_BLK_DEV_NBD=y` is now written in `config/android.config`, since
+  the launcher depends on it): 300 MB written through `/dev/nbd1` while
+  the two hogs exhausted memory and swap and the OOM killer fired; the
+  file read back with the SHA-256 it was written with, no storage error
+  in the kernel log.
+- A mistake repeated, for the record: `pkill -f PATTERN` in a command
+  line that contains PATTERN kills the shell running it.  It cost one
+  emulator run that looked like a reboot and was not (caught before it was
+  written down as one).
+
+### 2026-12-03, the second boot: the store on block devices from the start
+
+The owner started Carbon again after the reset; `android/scripts/ipad-boot.sh`
+with the rebuilt bundle (the launcher with the block devices in it).
+
+- **The rebuilt bundle boots.**  Android up 56 s after the kernel; the
+  launcher's own line, "system and data: network block devices from
+  10.55.0.1 12050"; `/android/system` on `/dev/nbd0`, `/android/data` on
+  `/dev/nbd1`, the GPU pack still over NFS; zram 320 MB.  Wi-Fi rejoined
+  its remembered network by itself.  The kernel's log is followed onto the
+  computer (`ipad-runs/kernel-follow-*.log`) and `panic_on_oops` is 0 for
+  the session: both new in the boot script, both seen working.
+- **YouTube in NewPipe on image 27 over the block devices** (the check
+  owed before a milestone): Big Buck Bunny, 360p embedded, 29.9 and 29.5
+  frames a second in two 13 s windows, no underrun
+  (`ipad-runs/20261203-storage/newpipe-360p-image27-nbd.txt`).  The owner,
+  watching: "playback is good".
+- **Loudness.**  The owner: "audio is very quiet on full volume".  The
+  codec's master volume -- the Linux edition's volume control, which its
+  key daemon moves and Android stops -- was at its boot value, 48 of 62,
+  which is 14 dB below full, underneath Android's own volume.
+  `slate-android` now sets it to 62 (0 dB, the top of iOS's own scale) at
+  each start and logs it.  Set by hand while the film played; the owner:
+  "audio is good".
+- **Volume Up, the hardware key**: pressed by the owner.  12 edges on its
+  GPIO line in `/proc/interrupts`, the key event delivered to NewPipe,
+  the media volume at 15 of 15.  The first hardware key seen under
+  Android.  The others have no edge counted yet.
+- **Eight minutes of the same film, a 20 s window each minute**
+  (`newpipe-360p-extended.txt`): 26.2-29.9 frames a second, the battery's
+  thermistor from 30.2 to 30.9 C.  In the first three minutes, and once
+  more later, the audio track underran (27,000-55,000 frames in a window:
+  half a second and more of silence) and frames were short; in the other
+  windows nothing was lost.  F-Droid was refreshing its repositories in
+  the background for those first minutes (64% of a core, the network and
+  `/data`).  **Not CPU time alone:** two busy loops beside the film,
+  both cores at 99%, cost nothing -- 30.2 frames a second, no underrun
+  (`background-load-cpuset-test.txt`).  What F-Droid's refresh takes from
+  the player (the Wi-Fi link, `/data`, memory) is not separated yet.
+- **Android's scheduling groups do not work here.**  `SchedPolicy:
+  add_tid_to_cgroup failed to write ... (Permission denied)`: the
+  mainline kernel lets only root, or the task's own user, move a task
+  between version 1 control groups; Android's kernels add a rule that
+  lets system_server (CAP_SYS_NICE) do it.  So every application stays
+  in the `foreground` set whatever Android thinks of it.  Measured
+  consequence for a film with a CPU-bound process behind it: none (above).
+  Left as it is; the kernel rule is a few lines if it ever matters.
+- **The emulator, the iPad's way** (`STORECONF=store-net.conf
+  android/qemu/run.sh start`, a store server on the loopback address): NFS
+  and both block devices through the launcher's own code, Android to
+  `sys.boot_completed`, stopped, the devices detached, the image clean
+  under `e2fsck`.  Two runs before that one died about 50 s in:
+  `block nbd0: Receive control failed (result -103)`, then I/O errors on
+  everything.  The cause is worth knowing: the store's link was `eth0`,
+  Android's Ethernet service took it and cleared its address to configure
+  it again, and Android's netd destroys every socket on an address that
+  is removed.  **The link that carries the store must not be one Android
+  manages.**  On the iPad it is `usb0`, which Android never has; in the
+  emulator the link is now renamed first.  (Inferred from the timing and
+  from the run with the link renamed, which has no error; netd was not
+  traced doing it.)
+- **The EGL presenter thread, measured on a quiet tablet**
+  (`android/gpu/experimental`, the library bound over the image's;
+  `ipad-runs/20261203-gpu/spd-ab-presenter-thread.txt`).  Shattered Pixel
+  Dungeon's title screen, the same library, the copy in `eglSwapBuffers`
+  / in the thread, twice each: 22.7, 23.1 / 28.1, 28.7 frames a second
+  (the image's own library just before: 22.7 and 20.1).  The application
+  uses more CPU doing it (0.73 s a second against 0.57), the tablet 65-69%
+  busy against 53-58%.  In the dungeon itself: 29.9 frames a second, the
+  game's own limit.  The picture is the same; touch moves the hero; the
+  game left for the launcher and brought back twice keeps drawing; no EGL
+  error, no crash.  VLC drawing H.264 with GLES is no different either way
+  (13-17 frames a second at 480p in both: its decoder is the limit).
+  Subway Surfers' loading screen draws.
+- **Image 28: the thread is the default.**  The patch moved from
+  `android/gpu/experimental` to `android/gpu/patches`; the driver built
+  from the tree is the library that was measured, byte for byte (md5
+  da3b898c...).  On the iPad, from the store, with nothing bound over it:
+  Android up in 38 s; Shattered Pixel Dungeon's title screen at 28.3 and
+  29.2 frames a second (`ipad-runs/20261203-gpu/spd-image28.txt`);
+  **YouTube in NewPipe, 360p: 30.2 and 30.0 frames a second, no
+  underrun** (`ipad-runs/20261203-storage/newpipe-360p-image28-nbd.txt`)
+  -- video does not go through EGL and is as it was.  The launcher's
+  volume line ran at this start ("sound: the codec's master volume at
+  0 dB").  `/data` unmounted cleanly from its block device at the stop
+  before (`e2fsck`: clean).
+- **Milestones.**  `ipad-nbd-20261203`: image 27, the bundle that booted
+  this session.  `ipad-gpu-thread-20261203`: image 28 with the same
+  bundle.  The launcher inside that bundle is one line older than the
+  tree (the master volume): after a boot from it, `amixer -c iPad2 cset
+  name='Master Playback Volume' 62` on the tablet's Linux, or copy
+  `android/target/slate-android` over.  The bundle rebuilt after this
+  has the line and has not been booted.
+- **Start times** (`ipad-runs/20261203-perf/launch-times.txt`; `am start
+  -W`, the process killed first / in the background): NewPipe 10.8 s /
+  1.7 s, F-Droid 10.5 / 5.7, Aurora Store 6.6 / 1.0, VLC 6.4 / 0.2, FOSS
+  Browser 10.2 / 0.3, Shattered Pixel Dungeon 2.2 / 1.2.  Cold starts of
+  6-11 s are the slowest thing a person meets here.
+- **Where a cold start goes: the cable**
+  (`ipad-runs/20261203-perf/cold-start-io.txt`).  NewPipe with the page
+  cache emptied first: 11.1 s, 65 MB read from the store (54 MB of it from
+  the system image), the two cores 42% waiting for I/O, 28% idle, 20% in
+  the kernel, 11% in user code.  At once again, its files cached: 2.4 s,
+  nothing read, 74% user code.  VLC 7.4 s / 1.3 s; Settings 2.2 s / 0.9 s.
+  The cable: plain TCP 7.2 MB/s, a sequential block read 7.1 MB/s, one
+  4 kB read 2 ms, the tablet 14% busy meanwhile -- the USB gadget link is
+  the limit, not the block protocol and not the CPU.  Compiling
+  applications further at install would not touch the 11 s; storage on
+  the tablet would (STANDALONE_INSTALL_PROPOSAL.md).  The link's own speed
+  belongs to the port's USB driver, shared with the Linux edition, and
+  was not touched: it carries the running system.
+- **Thirty minutes of YouTube at 360p** on image 28, nothing else done
+  on the tablet (`ipad-runs/20261203-perf/newpipe-360p-30min.txt`; a 20 s
+  window every two minutes, the film started again when it ended): every
+  window inside the film at 29.8-30.2 frames a second, **no audio
+  underrun in any**, 48-65% of the two cores, available memory steady at
+  194-201 MB, swap steady, the battery's thermistor between 30.5 and
+  30.9 C on the charger, no crash, no storage message in the kernel's
+  log.  (One window caught the film's last seconds and counts 6 frames a
+  second: the end, not a fault.)  Not established: hours rather than half
+  an hour, on battery, with the screen's heat in a closed case.
+- **The player's translucent controls over the film**
+  (`newpipe-360p-controls-overlay.txt`): shown and hidden by a tap every
+  two seconds for 18 s -- 29.8 frames a second with and without, no
+  underrun; SurfaceFlinger's share goes from 0.15 to 0.22 s a second.
+  The composer's saving for unchanged transparent layers holds.
+- **720p30 in software, measured** (the Phase 2 target for the hardware
+  decoder, taken here as the ceiling without it): 15.9 frames a second of
+  30, both cores full.  Section 1.8 has the figure.  360p stays the
+  default and 480p the selectable step up; nothing above is offered.
+- **The official YouTube application on the iPad**: 20.26.40 from Google
+  Play through Aurora Store, first attempt.  Its process starts (102 MB)
+  and no window ever opens; its log repeats `GMS core API Availability.
+  ConnectionResult=9`.  As in the emulator.  Left installed, stopped.
+- **What does disturb a film: bulk data going up the cable**
+  (`ipad-runs/20261203-perf/playback-disturbances.txt`,
+  `playback-dirty-limits.txt`).  Beside the film at 360p: 40 MB downloaded
+  over Wi-Fi -- nothing; the system image read with nothing cached --
+  nothing; two busy loops -- nothing (earlier).  60-80 MB written to
+  `/data` and synced: in 5 runs of 7 the film lost 1-2 s of sound (53,000
+  to 101,000 frames) and showed 19-26 frames a second for the 20 s.  That
+  is what F-Droid's refresh after a start, or an installation in the
+  background, does.  Three things tried against it, none a cure: small
+  dirty-page limits (8 MB / 2 MB: 4 runs of 8 still lose sound), a short
+  request queue on the block device (16 requests of 256 kB, 4 for
+  writeback: 4 of 4 lose sound), both set back.  And one thing learnt: 80
+  MB sent up the cable by plain TCP, no filesystem at all, lost a second
+  of sound in 1 run of 3 -- so part of it is the USB link under transmit
+  load, which is the port's driver and was not opened.  Not pinned down
+  further.  Until it is, or until the store is on the tablet: a film and
+  a large installation at the same time will stutter.
+- **Idle inventory** (`processes-idle.txt`): 202 MB in use by processes
+  and 97 MB by the kernel of 476 MB, 269 MB free or reclaimable, 103 MB
+  in zram stored in 34 MB.  The system pieces a tablet without telephone
+  or camera could lose (phone, calendar and its provider, cameraserver,
+  the statement service) come to about 12 MB together.  Not removed: too
+  little to pay for the risk to applications that expect them.
+
+### 2026-12-03, the third boot: "laggier than before", and image 29
+
+The owner booted the rebuilt bundle (the one with the volume line): it
+boots, the volume is right, **all the hardware buttons work** (the owner's
+report; in the boot that could be inspected, edges were counted on Home
+and Volume Up).  And: "NewPipe is noticeably laggier than before the
+reboot."  Two causes, both found on the tablet
+(`ipad-runs/20261203-perf/regression-after-reboot.txt`):
+
+- **A live stream is not a film.**  The owner was watching a live
+  channel.  NewPipe's "default resolution: 360p" applies to recorded
+  videos; a live stream is adaptive (HLS) and the player takes the best
+  rendition the device says it can decode and the network can carry --
+  1280x720 here.  Measured: 25 frames a second of it at best, 9.5 at
+  worst, the decoder alone using more than a core.  The device said it
+  could: AOSP's list gives its software H.264 decoder 2048x2048.
+  **Image 29 says what was measured instead**
+  (`android/device/slate/k93/media_codecs_slate_video.xml`): H.264 to
+  854x480 at 30 frames a second, VP9 to 640x360 at 30.  The same live
+  stream on image 29: the player takes the 854x480 rendition, 29.7 frames
+  a second, no underrun, 71-73% of the two cores.  Nothing is enforced --
+  a 720p file or a rendition chosen by hand is still decoded as fast as it
+  goes; players that ask are told the truth.
+- **The official YouTube application, left installed by the test of the
+  afternoon, starts with the tablet** and keeps trying to reach Google
+  Play Services: 68 s of CPU in the first six minutes, 72 MB.  It cannot
+  work here and was uninstalled (it is one tap in Aurora Store to have it
+  back).  Lesson for the compatibility tests: an application that fails
+  for want of Google's services is not left installed.
+- Not a regression: image 28's presenter thread (video does not use EGL),
+  the block devices (no error), the bundle (the same kernel).  A recorded
+  film at 360p was not measured again in this boot before the change;
+  after it, see below.
+- Image 29 verified after the change: the live stream at 480p and 29.7
+  frames a second; a recorded film at NewPipe's 360p at 30.0, no
+  underrun.  Milestone `ipad-live480-20261203` (image 29, the bundle the
+  owner booted).
+
+### 2026-12-03, the flash: permission to look, and what is there
+
+The owner: "prioritise standalone internal storage and independent boot
+development.  The ultimate goal is to completely replace iOS with Slate
+OS.  You have permission to investigate NAND and bootloader options, but
+obtain my approval before destructive modifications."  Everything below
+reads; nothing was written to the flash.
+
+- **The flash is PPN.**  `nandctl readid` (already in the Linux edition's
+  root): `50 50 4E` on both buses.  The question that had been waiting
+  for iOS's `ioreg` was answered by the chips.  Geometry from their device
+  parameters: 2 CAUs x 2048 blocks x 256 pages of 8 KiB a package, two
+  packages; firmware `020076P`.
+- **A reader for this geometry**, `android/nand/k93scan.c`, on the port's
+  read-only `ppn.c` unchanged; it checks the device parameters before it
+  reads anything.  The whole flash's page metadata in 13 minutes while
+  Android ran, no bus failure.  (Built with the port's glibc
+  cross-compiler: a static binary from the NDK would not start on the
+  tablet's Linux, "TLS segment is underaligned".)
+- **iOS 9.3.5's layout** worked out from those records, and **the map
+  proved by reading through it**: LwVM's signature in logical block 0,
+  the partition table (System 2041 MiB, Data 13,175 MiB), System's HFSX
+  header with 124.9 MiB free.  `STORAGE_ARCHITECTURE.md` section 9.
+- **Consequences**, written into `STANDALONE_INSTALL_PROPOSAL.md`: the
+  NAND routes are open; System cannot hold Android's system image; the
+  port's writer was proved on a different layout; and "replace iOS
+  completely" meets the boot ROM -- iOS as a small boot loader that hands
+  over by itself is what can be built.
+- Not done: a block device and a mount of System from Linux; the
+  kloader/"upgrade" iBEC test on 9.3.5 (needs the iPad in iOS on the
+  cable); anything that writes.
+
+### 2026-12-03, the flash, continued: System mounted under Linux
+
+- **The whole System partition read through the map** and checked on the
+  computer: the file count of the volume header, iOS 9.3.5's version
+  file, and 130,272 pages of the shared library cache against the SHA-1
+  hashes in Apple's signature -- none differs.
+- **The map in 6.3 s instead of 13 minutes**, from the tables of contents
+  at the end of each block group; equal to the full scan's in all
+  1,097,042 logical blocks.
+- **`k93nand`**: quick mount, LwVM, a read-only NBD device.  On the
+  tablet, beside a running Android: `mount -t hfsplus -o ro /dev/nbd4
+  /mnt/ios`; two large files hashed there equal the computer's copies;
+  9.2 MB/s sequential, about 1.4 ms a scattered read (the cable: 7.1 MB/s,
+  2 ms).  Stopped with TERM: clean.
+- **A mistake of mine, and its repair.**  My first `k93nand` had a wrong
+  check and fell into the slow path; `timeout` killed the ssh session, not
+  the tool, and I then killed the tool in the middle of a page read.
+  Both flash packages answered "general error" to everything after that.
+  Repaired with the port's documented bring-up (reset, slow timing, power
+  state, working timing) -- at the second attempt, because resetting the
+  second package had put the first back into low power.  `k93recover`
+  does both in the right order; 4096 pages re-read, identical to the
+  morning's.  Nothing was written to the flash by any of it.  The tools
+  now take signals only between pages, and `k93nand` refuses to build a
+  map from packages in that state.
+- **What follows for the plan:** Android's read-only system can be put on
+  the flash by iOS and read by Linux, with no flash writer of ours at all
+  (stage 2c-ro in the proposal).  It needs 165 MiB of room on System that
+  only the owner can decide to make.
+
+### 2026-12-03, the staged standalone installation begins
+
+The owner approved three things: the removable boot files on iOS's System
+once the start-from-iOS loader is verified; the removal of unneeded
+keyboard dictionaries (backed up, recovery verified, iOS kept working); and
+an investigation of the untethered jailbreak, to be installed only if it is
+shown to be compatible.  Erasing iOS and raw NAND writes stay closed.
+Every change to iOS is listed in `IOS_MODIFICATIONS.md`.
+
+- **The launcher** (`android/target/slate-android`) has three new modes.
+  `STORE_KIND=auto` (the default now): if a computer is on the cable and its
+  store answers, everything is as before; otherwise the store is the
+  tablet's own flash.  `STORE_KIND=flash`: `k93nand` serves iOS's System
+  partition read-only on `/dev/nbd4`, it is mounted as HFS+ read-only, and
+  `/slate` in it is the store.  `DATA_KIND=ram`: `/data` is a tmpfs laid
+  over a read-only SquashFS seed (or empty without one); what Android
+  writes is gone at the next start.  That is the price of having no flash
+  writer: the owner has not approved raw writes, and none is ready.
+- **A reset, and what it showed.**  While a long read of the flash ran
+  (`k93scan raw`, the baseline dump), Android was started beside it.  Ten
+  seconds after `boot_completed` the tablet reset into iOS.  The reader's
+  only message was `timeout: FMI+0x1c = 0x0000008c` -- and the bits it had
+  been waiting for (0x18) are set in the very value it printed: the flash
+  had answered; the process had been off the CPU for more than the 100 ms
+  the wait allows.  The reader then did what the port's code does after a
+  failure, `ppn_recover()`: a reset of the flash controller through the
+  power manager.  It had never run on this iPad before.  Seconds later the
+  tablet was gone.  *That the reset caused it is not proven* (no kernel
+  message got out); the sequence is all there is.  Both halves are fixed in
+  `android/nand`: waits do not count time the process was not polling
+  (`k93late.h`), and a failed read is read again, three times, with no
+  controller reset.  **Not yet verified under load on the iPad.**  It
+  matters: the standalone store is exactly a flash reader under Android's
+  load.  The owner's real `data.img` was not attached (Android was running
+  on a copy), and the dump stopped at 613,984 of 1,921,137 pages: to be
+  repeated with Android stopped.
+- **The store a tablet carries** (`android/scripts/standalone.sh pack`):
+  `system.sfs` recompressed with zstd -19 (247 -> 192 MiB), compared with
+  the original file by file, labels and owners included; ramdisk; GPU data;
+  202 MiB in all.
+- **iOS, read-only** (`android/scripts/ios-standalone.sh probe`): 104 MiB
+  free on System; no `du`, `wc`, `tr`, `awk`, `nohup` on this iOS, so iOS
+  lists and the computer counts.  The dictionaries are stored
+  **HFS-compressed**: 392 MiB of content in about 240 MiB of disk.  Removing
+  them frees the 240; a restore from the backup writes them uncompressed.
+  Any language can be put back; all 53 at once would be about 48 MiB short
+  even with Slate's files removed.  The owner was told before the removal.
+- **The loader is verified on this iOS** (the port's `--stay` test): kloader
+  and the patched iBEC, both in `/var/tmp`, no file on System.  The iPad
+  appeared in Recovery (CPID 8940, BDID 4) and one `reboot` returned it to
+  iOS.  It took 787 s because kloader hands over on the wake from sleep:
+  the screen is dark and the iPad is off USB until Home is pressed.
+- **The boot bundle** was rebuilt with the new launcher, `k93nand` and
+  `k93recover` (a2a1704f...; the last booted one, d301442f..., is in
+  `store-backup/`).  Unverified until it boots on the iPad.
+- **The untether, so far static only.**  EverPwnage 2.0 (March 2026) added
+  the iocaste untether for 9.3.5/9.3.6; its README says "Only 32bit devices
+  are supported", and the binary in the port's cached EverPwnage 2.0.3
+  carries a device table that names `iPad2,1`.  It installs through racoon,
+  `/etc/dhcpd.conf`, `/etc/fstab` and a replaced `wifiFirmwareLoader`, and
+  says it undoes its changes if installation fails.  No uninstall or
+  recovery procedure is documented upstream.  Not installed.
+
+### 2026-12-03, Android from the tablet's own flash
+
+- **Started from iOS, no kDFU**: `linux` on iOS (kloader, 12H321's patched
+  iBEC) loaded `/kernelcache` from iOS 9.3.5's System partition and Linux
+  came up; the rebuilt bundle (a2a1704f...) started Android on the cable
+  store as before.  So that iBEC reads this iOS's flash layer, LwVM and
+  HFS+ -- the open question of `p105-nand-other-ios.md` for the boot.
+- **Android from the flash** (`STORE_KIND=flash`, cable attached only to
+  watch): `k93nand` mapped the flash in 6.1 s, System mounted read-only,
+  `system.sfs` (zstd) loop-mounted from it, the GPU data bound from it,
+  `/data` a tmpfs.  `boot_completed` **95 s** after `slate-android start`
+  on an empty `/data`; **63 s** with the 27 MiB seed (Wi-Fi settings,
+  NewPipe, the browser) as the read-only lower layer of an overlay (seed
+  read over the cable for this test; system from the flash).  60 MiB read
+  from the flash at 8.9 MB/s while Wi-Fi scanned: no error on either.
+- **The first attempt took ten minutes** and Android reported "System UI
+  isn't responding": at that start the Wi-Fi chip stopped answering
+  (`sdhci-apple-s5l: data buffer could not be realigned`, then
+  `brcmf_sdio_htclk: HT Avail request error: -5` 100,000 times, each
+  printed to the serial console).  Unbinding and binding the SDIO host
+  brought the chip back.  It did not happen at the next two starts, and
+  neither the flash reader's start nor its reads reproduce it.  Open.
+- **A reset, with its cause on record this time.**  Seconds after Wi-Fi
+  connected on the seed, the kernel died in
+  `brcmf_p2p_send_action_frame+0x26c` (`wpa_supplicant`, NULL + 0x1214):
+  the driver sends every action frame through a P2P device interface that
+  nothing here creates; on a social channel the first use is the
+  `saved_ie.probe_req_ie_len` test.  `panic=10`, back to iOS.  This is
+  independent of the store, depends on what the neighbourhood transmits,
+  and may be what was behind the "unexplained" reset of the morning and
+  the one of 20:18 (no log survived either; the flash reader's
+  `ppn_recover()` stays a suspect for the latter and stays removed).
+  Patch `devices/a5/patches/tree/0010`: the primary interface when there
+  is no P2P device.  Bundle dfc579ca...: **built, not yet booted.**
+
+### 2026-12-03, the first start with no computer, and the data that was deleted
+
+- **Android started with the cable out** (the owner: `linux` run over ssh,
+  cable pulled while the screen was dark, Home pressed).  The tablet's own
+  log: `UDC state=not attached`, `store: no computer on the cable`,
+  `store: the tablet's own flash (System:/slate)`, `/data` in memory over
+  `/mnt/store/data-seed.sfs`; Android's init 14 s after the kernel.  The
+  kernel was the one with the Wi-Fi driver fix; no oops, no SDIO error.
+- **The owner saw `com.android.phone` and Clock stop.**  Logs taken before
+  anything was touched (`ipad-runs/20261203-standalone/nocable-*`):
+  SQLite could not open databases under `/data/user_de/0/...` with ENOENT,
+  because the directories were gone: 142 whiteouts in the overlay's upper
+  layer.  The package manager had deleted them itself.  For 53 packages
+  `installd` answered `Failed to restorecon ... (code 95)`, the package
+  manager "recovered" by destroying the package's data and creating it
+  again, and that failed the same way 193 times.  Code 95 is EOPNOTSUPP:
+  Android 8.1's policy has no `fs_use` rule for `overlay`, so the kernel
+  does not treat the overlay as a filesystem that stores labels (its mount
+  line lacks `seclabel`; the squashfs under it and the tmpfs over it have
+  it) and refuses `setxattr security.selinux`.
+- **This also happened in the cable test of the seed earlier the same
+  evening**, which was reported as "63 s over the seed" from
+  `boot_completed` alone.  That report was wrong to stop there: an
+  Android that deletes its applications' data has not started correctly.
+- **Fix:** `fs_use_xattr overlay u:object_r:labeledfs:s0;` in the
+  platform part of the policy (`device/slate/k93/sepolicy-plat/fs_use`,
+  `BOARD_PLAT_PRIVATE_SEPOLICY_DIR`; the vendor part cannot carry the
+  statement on 8.1 -- the first build failed there).  The policy is in the
+  ramdisk.  Tested on the iPad with the new ramdisk read over the cable
+  and everything else from the flash: mount line with `seclabel`; 0
+  restorecon failures, 0 "Recovery failed", 0 fatal exceptions, 0
+  whiteouts; `/data/user_de/0/com.android.deskclock/databases` labelled
+  `app_data_file`; Wi-Fi connected, 2 of 2 pings; NewPipe opened with the
+  owner's tabs.  A superblock keeps the labelling behaviour it got when it
+  was mounted, so this showed only at the second start after the new
+  policy was loaded; **a cold start with the new ramdisk on the flash is
+  still to be seen.**
+- The system image built with it (image 30) is not deployed: the flash and
+  the cable store keep image 29's system; only the ramdisk changes.
+- **Cold start with the new ramdisk on the flash** (21:53, cable in, the
+  computer's store stopped on purpose): `store: a cable, but no store on
+  the computer after 20 s`, then the flash.  The overlay's mount line has
+  `seclabel` from the first mount; 0 restorecon failures, 0 "Recovery
+  failed", 0 fatal exceptions, 0 whiteouts; NewPipe and the browser
+  installed; Wi-Fi connected, 2 of 2 pings; the screen enabled 69 s after
+  the kernel started, 20 of them the wait for the computer.  No oops, no
+  SDIO error, no read error on `/dev/nbd4`.  Milestone
+  `ipad-standalone-20261203`.
+
+### 2026-12-03, night: the full image of the flash
+
+- **Every page read** (`k93scan raw`, 21:57-22:48, Android stopped, the
+  tools with the scheduling-proof waits and without the controller reset):
+  2,097,152 pages, 17.2 GB on the computer, 0 bus failures, 0 general
+  errors.  1,801,403 written, 286,021 erased, 9,728 in 38 retired blocks.
+- **Verified four ways** (`android/nand/k93image.py`, results in
+  `ipad-runs/20261203-nandfull/verify-*.txt`): 40,000 written pages read a
+  second time are identical; all 1752 tables of contents agree with
+  1,792,296 page records; the System partition rebuilt from the image
+  mounts on the computer and the 14 files of `/slate`, the kernel, the
+  ramdisk, the device tree, kloader and the iBEC have the hashes they were
+  installed with; 509 MiB of Apple's library cache match the page hashes in
+  Apple's own signature.
+- **It cannot be put back**: nothing here writes the flash, and Data's
+  file contents are encrypted with keys that exist only in the iPad.  It is
+  the record of the state before any writer of ours exists.
+- The map built from the image has 1,074,976 logical blocks, the number
+  the launcher's reader reports at every start.
+
+### 2026-12-03, night: the hand-over daemon on the iPad
+
+Installed with the owner's word (`ios-standalone.sh handover-install`).
+Evidence in `ipad-runs/20261203-standalone/handover*`.
+
+- **Guards, under launchd without handing over** (`handover-test`): the
+  stay-in-iOS switch, no second hand-over within ten minutes, the switch
+  set during the 25 s wait, one loader per start of iOS: 4 of 4.  The
+  ten-minute guard also held three times in the real situation, after
+  failed hand-overs ("handed over 276 s ago and iOS is back").
+- **Attempt 1 (22:56, fired by hand): nothing happened.**  iOS killed
+  kloader one second in: `per-process-limit` in its memory report.  A
+  launch daemon's own process is allowed 5 MB
+  (`com.apple.jetsamproperties.K93.plist`, Daemon/Override/Global);
+  kloader holds 5.5 MB.  Reproduced with a 12 MB stand-in: killed as the
+  job's process, alive as its child and as an orphan.  Fix: kloader as a
+  child, `AbandonProcessGroup` in the plist.  iOS had not restarted.
+- **Attempt 2 (23:04, same session): iOS panicked and restarted by
+  itself**, in kloader, reading 0x200 bytes 2 MB below where the kernel
+  was -- its search for the kernel went wrong in a session where a loader
+  had been killed half-way and Carbon had been run twice.  Fix: one loader
+  per start of iOS.
+- **Attempt 3 (23:10, fresh session, fired by hand 100 s after the
+  jailbreak): Slate OS started.**
+- **Attempt 4 (23:23, started by Carbon's jailbreak itself, 28 s after
+  it, 2.3 min after iOS's start): the tablet slept and the wake hung**;
+  Power + Home brought iOS back.  Measured in the next session: load
+  average about 10 for the first minutes (iOS still starting; Carbon
+  restarts the screen's processes), under 3 some minutes later, under 1 at
+  rest.  Fix: wait 25 s, then until the load has been under 3.0 twice
+  running; give up after 8 minutes.
+- **Attempt 5 (23:40 jailbreak, nothing from the computer): the daemon
+  started the loader 3.3 minutes after the jailbreak, the owner pressed
+  Home at 23:52, Slate OS answered at 23:52:18** and Android started.
+- So: one hand-over of the intended kind has worked.  The load explanation
+  rests on few runs; "reliable" needs several clean ones in a row, and the
+  moment to press Home is not visible on the tablet.
+- Wi-Fi during these runs: the driver was asked five times at each start
+  for an action frame outside a P2P session (the 2026-12-03 crash) and
+  answered `sending action frame has failed`; a 25 s Wi-Fi Direct search
+  did no harm.  An eight-hour soak (`wifi-soak.sh run 480 --stress`)
+  started at 23:53.
+
+### 2026-12-04, morning: the night on Wi-Fi
+
+`wifi-soak.sh run 480 --stress`, from 23:53:10 to 07:07:09 (435 samples,
+7 h 14 min; stopped 46 minutes early by hand, to use the owner's morning
+for hand-over cycles).  Android idle on the cable, the computer's store,
+nobody using the tablet.  **Verified on the iPad:**
+
+- The tablet answered every minute: 0 samples "gone", 0 restarts, uptime
+  26,091 s at the end.  Android: 0 fatal exceptions, 0 ANRs, 0 low-memory
+  kills; four cached processes ended, as they do.  230 MB available and
+  14 of 320 MB of swap in use at the end.
+- Connected in 420 of 435 samples.  The other 15 are the first one (51 s
+  after the start) and the 14 taken about ten seconds after a Wi-Fi
+  off/on: all 14 were connected again at the next sample.  How long a
+  reconnect takes was not measured more finely than that minute.
+- Pings to 1.1.1.1 through `wlan0`: 2101 of 2175; outside those 15
+  samples, 2099 of 2100.  6 ms on average; two minutes were slow (137 ms
+  at 06:16, 115 ms at 06:24).  Signal -38 to -35 dBm (the tablet was a
+  few metres from the access point: nothing here says anything about
+  range).
+- The kernel, from the whole night's log
+  (`ipad-runs/kernel-follow-20261203-235228.log`), not from the CSV:
+  **0 oopses, BUGs or warnings.**  The frame that crashed the driver on
+  2026-12-03 was asked for 20 times, in four bursts of five (02:53, 02:54,
+  05:18, 07:01), and refused each time (`sending action frame has
+  failed`).  Only the first burst follows a stress step; Android sends
+  them by itself too.  The 29 Wi-Fi Direct searches caused none.
+  `could not get assoc req (-52)` once per association (15), harmless.
+  The SDIO host logged one line, 3 s after the start (a data word late,
+  realigned), and nothing in the seven hours after.
+- A flaw in the soak's own numbers: its kernel counters are counted in
+  `dmesg`, whose ring wraps during a night, so they fall as well as rise
+  (brcmfmac 3 -> 0 -> 10 -> 5 -> 10).  The kernel follower's file is the
+  record; the CSV's connection, ping and Android columns are not affected.
+- **Not covered:** Wi-Fi under load (video, downloads) for hours; the
+  same from flash with no cable; a weak signal; the intermittent SDIO
+  failure at start, which did not show.
+
+Also new: `ios-standalone.sh handover-watch` and `linux-wait`.  They only
+look at the cable (`lsusb`, then ssh to Slate OS) and say when the tablet
+leaves USB under the loader -- the moment to press Home, which the dark
+screen does not show -- with a desktop notification on the computer.
+Nothing is sent to iOS: a login there raises the load the daemon waits on.
+
+### 2026-12-04, morning: the hand-over, twice more
+
+Same daemon as attempt 5, nothing changed on the iPad.  Each cycle: Slate
+OS's `reboot` to iOS, the owner taps Jailbreak in Carbon and leaves the
+tablet alone, `handover-watch` reports the USB disconnect, the owner
+presses Home, `linux-wait` reports Slate OS and Android.  Nothing was sent
+to iOS from the computer.  **Verified on the iPad:**
+
+| cycle | iOS on the cable | left USB (loader) | Slate OS answers | Android booted |
+|---|---|---|---|---|
+| 6 | 07:08:38 | 07:18:08 | 07:18:35 | 07:19:22 |
+| 7 | 07:30:29 | 07:34:12 | 07:34:40 | 07:35:23 |
+
+- After each: 0 kernel oopses, 0 fatal exceptions, 0 "Recovery failed",
+  Wi-Fi connected by itself, the computer's store on the cable.
+- Cycle 7's loader ran 3 min 43 s after iOS appeared on the cable --
+  about where attempt 4 hung without the wait for iOS to settle.
+- With attempt 5 that is **three hand-overs in a row started by the
+  jailbreak alone**, none failed since the settle wait went in.
+- The ten-minute guard was respected, not tested, here: cycle 7's restart
+  was held back until 07:30.
+- **Not covered yet:** the same with the cable unplugged (Android from the
+  flash store; no watcher, so the owner waits about five minutes and
+  presses Home).  The daemon's own log of these cycles (how long it
+  waited) is on iOS and has not been read: a login to iOS disturbs the
+  very thing it measures.
+
+### 2026-12-04, 08:15: the hand-over with no cable, and a fourth on it
+
+- **Cycle 8 (08:02, on the cable):** iOS had sat idle for a quarter of an
+  hour before the jailbreak, so the daemon's wait was short: the loader
+  ran about 40 s after the tap.  Slate OS answered 08:03:20, Android
+  booted 08:04:06.  The owner had no instructions in front of them at the
+  time ("im not actually sure what im doing"): the steps are now given in
+  full, in order, each time.
+- **Cycle 9 (the disconnected one).**  08:15:03 `reboot` to iOS; 08:16:35
+  the owner unplugged the cable, tapped Jailbreak, left the tablet alone,
+  pressed Home after about five minutes; 08:31:05 the cable was plugged
+  back in and Slate OS answered, 361 s into its uptime.  **Verified on
+  the iPad**, from its own kernel log
+  (`ipad-runs/20261204-nocable/`):
+
+  | uptime | |
+  |---|---|
+  | 5.9 s | USB: not attached |
+  | 6.2 s | `store: no computer on the cable` |
+  | 12.7 s | the flash map: 1813 block groups by their tables, 7 page by page |
+  | 12.8 s | `store: the tablet's own flash (System:/slate)` |
+  | 14.3 s | `/data` in memory over the seed |
+  | 361 s | USB: the computer appears (the cable, plugged in by the owner) |
+
+  At 375 s: Android booted, 53 packages, Wi-Fi connected by itself (the
+  seed's network), 0 kernel oopses, 0 fatal exceptions, 0 "Recovery
+  failed", 14 of 256 MB of the in-memory `/data` used, battery 98%.  The
+  driver refused the crashing action frame five times, as at every start.
+- **So the whole chain has now run with no computer anywhere in it:**
+  iOS -> the owner's Jailbreak tap -> the daemon's wait -> the loader ->
+  the owner's Home press -> Slate OS from the flash -> Android.  Five
+  hand-overs in a row since the settle wait went in (23:43, 07:18, 07:34,
+  08:02, 08:2x), none failed.
+- What it still asks of the owner: the tap in Carbon (the jailbreak is
+  semi-untethered; the untether is not installed, by the owner's order)
+  and the Home press, with no sign on the screen of when.  What it still
+  cannot do: keep anything Android writes (section 10 of
+  STORAGE_ARCHITECTURE.md).
+
+### 2026-12-04, morning: storage -- the owner's terms, and a power-cut rig
+
+- Offline look at the flash image (STORAGE_ARCHITECTURE.md section 10),
+  then the owner's terms: no hardware keys, no decryption of iOS's data,
+  no protected Apple firmware; iOS's file-system interfaces, container
+  files, simulated flash, synthetic data.  Two of my steps toward the
+  first three had already been stopped by a safety filter; they are not
+  retried.
+- **The limit, written down (section 11.1):** iOS's file system exists
+  only while iOS runs; Slate OS replaces iOS while it runs; so there is no
+  interface through which Android's writes could reach the tablet's flash
+  without a flash write of ours.  Standalone internal storage is therefore
+  blocked, not delayed.
+- **What was built instead (emulator, synthetic data):**
+  `android/storage/` -- a logged data disk (`run.sh DATALOG=1`), a
+  checker that replays the log to any moment as a power cut would leave
+  the disk (`cutlog.py`), a synthetic workload with a manifest of
+  promises, Android's own run through a first start and two installs, and
+  six boots on cut disks.  1,782 cuts with the launcher's mount options:
+  none left a wrong disk.  Two controls (no write barriers; no fsync)
+  fail as they should.
+- **The launcher** now runs `e2fsck -p` before it mounts `/data` and
+  starts in memory, saying so, when that fails.  *Emulator*; not in the
+  tablet's bundle.
+- Android's writes, measured: 43 MiB for a first start, 0.1 MiB a minute
+  idle, about twice an APK's size and more to install it.
+
+### 2026-12-04, late morning: toward Alpha 0.1 -- memory, recovery, the Wi-Fi bus, video
+
+The owner's list: the launcher's safeguards, the Wi-Fi start failure,
+NewPipe from the flash, automatic filesystem recovery, boot time and
+responsiveness, battery and sleep, unneeded services, memory, the
+standalone start, and an Alpha 0.1 milestone; no destructive flash change,
+no untether.  Later the same morning: hardware video decoding, as an
+investigation (VIDEO_ACCELERATION.md).
+
+- **NewPipe from the flash store** (system image read from the tablet's
+  flash, `/data` in memory over the seed, cable attached only to watch):
+  360p 28.9-29.9 frames a second, 480p 29.6-30.0 embedded and 29.2-29.9
+  full screen, no audio underrun in any window
+  (`ipad-runs/20261204-alpha/newpipe-flash-*.txt`).  The same numbers as
+  over the cable.
+- **Why the tablet was slow on its own flash: the image was in memory
+  twice.**  A round of twelve application starts and switches
+  (`android/scripts/appswitch.sh`) took 128-142 s, with some task waiting
+  for memory 70% of that time, and 300,000-390,000 pages read back that had
+  been dropped.  The flash was hardly involved (0.3 MB/s): `mount -o loop`
+  reads an image file through the page cache, so the whole compressed
+  system image (192 MiB) and seed (27 MiB) sat in memory beside the pages
+  decompressed from them -- 220 of 468 MiB -- and Android's own pages were
+  evicted and decompressed again without end.  `MemAvailable` said 190 MiB
+  free throughout; it was counting the copy.
+  `android/target/slate-loop.c` mounts an image file through a loop
+  device with direct I/O.  **On the iPad** (launcher and tool copied into
+  the running tablet's memory, Android restarted, old kernel): the same
+  round in **93-97 s**, 86,000-99,000 pages read back, waiting for memory
+  38-46 s; coming back to an application that was open: Settings 11.5 s
+  -> 1.5 s, NewPipe 8.9 -> 2.0, the clock 6.7 -> 0.6, the browser 7.4 ->
+  5.2.  The first round after a boot is not faster (138 s): everything is
+  read from the flash once, at the flash's 8.9 MB/s.
+- **Not the answer:** `vm.swappiness` 180 and 200 made it worse (146 s,
+  174 s).  It stays at 100.
+- **What is now read from the flash, and the block size.**  With direct
+  I/O a round read 324 MiB of system image to bring back 337 MiB of
+  pages: twice what full use of each 128 KiB block would need.  The
+  standalone pack is now made with 32 KiB blocks (197 MiB against 188;
+  `standalone.sh`, `SFS_BLOCK`).  *Not yet on the tablet, not yet
+  measured.*
+- **The kernel's console.**  Every kernel message went out of the serial
+  port nobody listens on, a character at a time (earlycon with
+  `loglevel=8 ignore_loglevel`): the audit lines of a permissive SELinux
+  are 20 ms apart in the log for that reason.  Switching it off at run
+  time made no measurable difference to application starts (three runs
+  each way), so it was not the cause of the slowness above; the Android
+  edition's command line is quiet now all the same (`quiet loglevel=3`;
+  `SLATE_ANDROID_CONSOLE=verbose` brings it back).
+- **Automatic recovery, on the iPad.**  Android on the cable store with
+  the new launcher; a script wrote files with random content, recorded
+  each one's SHA-256 in a manifest only after `sync`, and after 30 s the
+  data disk was disconnected under the mounted filesystem (`nbd-client -d`:
+  what is not on the disk by then is lost, as at a power cut).  Android
+  stopped and started: `e2fsck -p` replayed the journal, the launcher
+  said so, Android booted, and **53 of 53 files in the manifest were whole**
+  (55 existed at the cut; the two newest had not been promised).  An
+  earlier cut under Android's own writes alone: journal replayed, clean
+  (`ipad-cut-test.txt`).  Not covered on hardware: damage beyond what
+  `-p` mends (emulator only: the launcher starts in memory and says so).
+- **Image 31**: without ART's debug build (9 MB) and the MTP documents
+  provider; `cameraserver`, the CAS HAL and `storaged` stopped once the
+  boot has completed (the camera service is off in the framework, so
+  nothing asks for the native one).  On the iPad over the cable: boots,
+  no crash, the three gone.  There was not much else to remove: the image
+  was Wi-Fi-only already (no RIL, no voice or SMS, no Bluetooth, no
+  camera, no NFC).  Telephony's packages stay, because applications ask
+  `TelephonyManager` questions and must get answers; the VR service
+  stays, because SystemUI in 8.1 dereferences it without a check.
+- **The Wi-Fi start failure.**  The log of 2026-12-03 shows it began at
+  the moment the launcher took `wlan0` down, with the host driver's
+  buffer check failing four times in a row ("could not be realigned");
+  brcmfmac then read every register one word late and the chip hung.  What
+  made the check's own reads fail was not recorded.  Changes
+  (`sdhci-apple-s5l.c`): the check retries after telling the card to
+  stop sending (an I/O abort for both functions) and logs why it failed;
+  **while the buffer is not known to be in step no data transfer is let
+  through** (an error instead of stale data); counters a watcher can
+  read; a fault injector (`inject`).  The launcher's guard reads the
+  counters every ten seconds and, if the bus is out of step or throwing
+  errors by the dozen twice running, turns Android's Wi-Fi off, unbinds
+  and binds the controller, and turns it on again -- what was done by
+  hand that evening.  brcmfmac loses its debug build, which is what
+  printed 100,000 lines.  *Built; the next entries say what the iPad
+  did.*
+- **Battery log**: the guard writes a line a minute to
+  `/run/slate-android/battery.log` (`slate-android battery`).
+- **Video**: the software decoder measured at 480p (30.1 frames a
+  second, on time), 720p (15.1, half the frames dropped, 42 ms late) and
+  1080p (0.2); the hardware decoder investigated and not attempted
+  (VIDEO_ACCELERATION.md).
+
+### 2026-12-04, midday: the new kernel on the iPad -- the Wi-Fi bus, tested with its fault
+
+Two boots from the computer (the owner tapped Jailbreak and pressed Home
+for each): bundle 50b2041f, then e1a6220c with one more fix.  Evidence:
+`ipad-runs/20261204-alpha/wifibus-*.txt`, `wifi-restarts-8.txt`.
+
+- **Boot**: Android's boot completed 45-47 s after the kernel (image 31,
+  cable store, quiet console), 40-42 s after Android's init; no fatal
+  exception.
+- **The fault is real and happens at every start.**  On each of the
+  three kernel starts today the driver logged, at 1.7-1.8 s, "data
+  buffer one word late after an error: realigned (1)": the state that
+  hung the chip on 2026-12-03 occurs during card initialisation as a
+  matter of course, and the check puts it right.  What made the check
+  itself fail that evening is still not known.
+- **Injected faults** (`android/scripts/wifibus-test.sh`):
+  1. a read left unread across a reset: realigned, the gateway answers;
+  2. the same with the check failing once: "could not be realigned",
+     then realigned at the next transfer, 0 transfers refused, the
+     gateway answers;
+  3. the check failing for good: the bus refuses data (an error to
+     brcmfmac instead of stale words), the launcher's guard sees it at
+     its next look and unbinds and binds the controller.  **On 50b2041f
+     the chip did not come back** ("SB chip is not supported"): the
+     buffer was still one word late after the bind and nothing checked
+     it before the chip's ID was read.  The driver now checks once
+     before the first transfer after it takes the controller.  **On
+     e1a6220c**: fault at 90.8 s, the guard's restart at 106 s, the
+     controller bound at 116 s, "realigned", the chip back 1 s later,
+     the gateway answering again without anyone touching the tablet.
+- **Eight restarts of Android in a row** (e1a6220c): boot completed in
+  42-44 s each time, the gateway answered 50-54 s after each start,
+  the bus counters did not move, no guard restart was needed, no fatal
+  exception.  Yesterday's failure was at exactly this step (an Android
+  restart after `wlan0` was taken down).
+- Not covered: a failure of the chip that is not this bus fault; more
+  than eight restarts; the same on the tablet's own flash with no cable
+  (it runs the same kernel code, and is to be seen after the install).
+
+### 2026-12-04, midday: the video decoder identified; two investigations stopped
+
+- The decoder block powered by hand, its ID read, powered off: an
+  Imagination core, ID `0x03039bc7`, revision 3.0.7
+  (VIDEO_ACCELERATION.md section 8.5).  Experimental; nothing of it in
+  the build.  The comparison with the open drivers and the public
+  firmware was stopped by the assistant's safety system and not done.
+- Apple's own firmware for it cannot be had within the owner's
+  conditions (section 7).
+- Starting without the Jailbreak tap: on hold, by the owner
+  (STANDALONE_INSTALL_PROPOSAL.md section 8).  The Carbon start is
+  unchanged.  Carbon's exploit hung twice today ("Exploiting"); a
+  restart of iOS and a second tap got through each time.
+- CoolBooter (a dual-boot tool for jailbroken iOS, looked at on the
+  owner's request, not installed): its site publishes **no partitioning
+  documentation** -- a landing page, a warning that failures can cost
+  data and need a factory reset, and a link to a deprecated source
+  archive of its partitioner.  Nothing to assess, and nothing changed.
+
+### 2026-12-04, early afternoon: the system image's block size, measured
+
+`android/scripts/blocksize-test.sh "128 64 32" 2` on the iPad (bundle
+e1a6220c, image 31, the image file over the cable through `slate-loop`
+with direct I/O, `/data` in memory over the seed -- the arrangement of a
+start from the flash).  Each run: six applications started in turn, twice
+round (`appswitch.sh`).  Raw: `ipad-runs/20261204-blocksize/`.
+
+| SquashFS block | image size | run 1 / run 2, wall | read from the image file | waiting for memory ("some") |
+|---|---|---|---|---|
+| 128 KiB (as installed until now) | 196.0 MB | 119 s / 93 s | 459 / 340 MiB | 63 s / 42 s |
+| 64 KiB | 200.9 MB | 88 s / 77 s | 257 / 189 MiB | 38 s / 30 s |
+| 32 KiB | 204.8 MB | 84 s / 71 s | 202 / 136 MiB | 37 s / 25 s |
+
+- 64 KiB against 128 KiB: 22% less time and 44% less read, on the mean of
+  the two runs.  A page fault brings in a whole compressed block; with
+  468 MB the smaller block wastes less memory on neighbours nobody asked
+  for, and so evicts less.
+- 32 KiB against 64 KiB: a further 6% in time and 24% in reads, for
+  3.9 MB more image.
+- **Chosen for the pack: 64 KiB.**  iOS's System partition has 11 MiB
+  free; the 64 KiB image is the size of the one installed now, and the
+  32 KiB one would take a third of what is left for a small gain.
+  `SFS_BLOCK` in `standalone.sh` stays settable.
+- No fatal exception in any run.  Two runs each is a small sample, and
+  the order of the runs was fixed (128, 64, 32), so later runs may have
+  profited from a warmer NFS server; the differences between 128 and 64
+  are larger than between the two runs of one size, those between 64 and
+  32 are not.  The script's boot-time line repeated itself for the third
+  image and is not used.
+- Not yet installed on the iPad: the next standalone installation.

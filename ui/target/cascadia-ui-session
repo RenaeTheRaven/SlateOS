@@ -1,0 +1,130 @@
+#!/bin/sh
+# cascadia-ui-session -- Cascadia UI on the glass, and the console back after.
+#
+#   cascadia-ui-session [UI ARGS]          run it here (from the glass console)
+#   cascadia-ui-session --background [..]  detached: from ssh, survives the logout
+#
+# fbkeyboard draws on the same framebuffer and reads the same touchscreen,
+# so it is stopped while the UI runs and started again, with the arguments
+# stage 2 gave it (/run/fbkeyboard.args), whenever the UI ends -- by Exit,
+# Home x3, SIGTERM, or a crash.  The text console is given back the same way
+# (cascadia-ui --restore-console), even if the UI died without doing it.
+#
+# With an administrator set (docs/SECURITY.md), the console's shell is
+# ended when the UI starts and again when it ends, so the console behind it
+# always starts at a password prompt (slate-console-login) -- not at the
+# root shell that boot left logged in.  Terminal, once it has the password,
+# leaves a moment's token that lets the console straight in.
+#
+# Everything is in RAM: nothing here writes to the iPad's flash.
+
+BIN=${CASCADIA_UI_BIN:-/usr/local/bin/cascadia-ui}
+LOG=${CASCADIA_UI_LOG:-/tmp/cascadia-ui.log}
+PIDF=/run/cascadia-ui.pid
+
+if [ "${1:-}" = --background ]; then
+    shift
+    setsid "$0" "$@" </dev/null >/dev/null 2>&1 &
+    n=0
+    while ! pidof cascadia-ui >/dev/null 2>&1 && [ $n -lt 50 ]; do sleep 0.1; n=$((n + 1)); done
+    echo "cascadia-ui: started in the background (log: $LOG; stop: cascadia-ui-stop)"
+    exit 0
+fi
+
+# started on the glass console itself, with an administrator: that console's
+# shell is about to be ended (below), and this with it -- so detach first
+if [ -s /etc/slate/admin ] && [ "$(readlink /proc/$$/fd/0 2>/dev/null)" = /dev/tty0 ] && [ "${1:-}" != --boot ]; then
+    exec "$0" --background "$@"
+fi
+
+# end whatever runs on the glass console (its login shell and what that
+# started): getty starts again, at slate-console-login
+console_lock() {
+    [ -s /etc/slate/admin ] || return 0
+    for p in /proc/[0-9]*; do
+        pid=${p#/proc/}
+        [ "$pid" = 1 ] || [ "$pid" = $$ ] && continue
+        [ "$(readlink "$p/fd/0" 2>/dev/null)" = /dev/tty0 ] || continue
+        kill -HUP "$pid" 2>/dev/null; kill "$pid" 2>/dev/null
+    done
+    echo "== $(date): the console locked (administrator set)" >> "$LOG"
+}
+
+# --boot: from stage 2, at the end of the boot.  The UI needs the
+# touchscreen -- without it the glass would show a dashboard nobody can
+# use -- so it waits up to 30 s for one (z2-boot and the driver come up in
+# the background) and otherwise leaves the console as it is.
+if [ "${1:-}" = --boot ]; then
+    shift
+    echo "== $(date): boot: waiting for a touchscreen" >> "$LOG"
+    [ -e /run/slate-splash ] && { echo "80 waiting" > /run/slate-splash.new && mv -f /run/slate-splash.new /run/slate-splash; }
+    n=0
+    while ! "$BIN" --probe 2>/dev/null | grep -q '^touchscreen: /dev/'; do
+        n=$((n + 1))
+        if [ $n -ge 30 ]; then
+            echo "== no touchscreen after 30 s: not starting, the console stays" >> "$LOG"
+            # the splash gives the console back as it ends
+            pidof slate-splash >/dev/null 2>&1 && kill $(pidof slate-splash)
+            dmesg -n 8 2>/dev/null
+            exit 0
+        fi
+        sleep 1
+    done
+    # fbkeyboard is started just before this by stage 2: let it be there to
+    # be stopped, rather than appear after the UI has the screen
+    n=0
+    while ! pidof fbkeyboard >/dev/null 2>&1 && [ $n -lt 10 ] && [ -s /run/fbkeyboard.args ]; do
+        sleep 0.5; n=$((n + 1))
+    done
+fi
+
+# one UI at a time: two would fight over the framebuffer and the touchscreen
+# (the pidfile alone missed one that a fast stop-and-start left behind)
+if pidof cascadia-ui >/dev/null 2>&1 || { [ -s "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }; then
+    echo "cascadia-ui is already running (pid $(pidof cascadia-ui)); cascadia-ui-stop ends it" >&2
+    exit 1
+fi
+[ -x "$BIN" ] || { echo "no $BIN" >&2; exit 1; }
+
+# users, devices, root's password (slate-secure), and the console
+[ -x /usr/local/bin/slate-secure ] && /usr/local/bin/slate-secure >> "$LOG" 2>&1
+console_lock
+
+fbk=0
+if pidof fbkeyboard >/dev/null 2>&1; then
+    fbk=1
+    kill $(pidof fbkeyboard) 2>/dev/null
+    n=0
+    while pidof fbkeyboard >/dev/null 2>&1 && [ $n -lt 20 ]; do sleep 0.1; n=$((n + 1)); done
+fi
+
+child=
+restore() {
+    trap - EXIT TERM INT HUP
+    # the iPad is going down: the shutdown screen has the glass (slate-splash)
+    if [ -e /run/slate-shutdown ]; then
+        rm -f "$PIDF"
+        return
+    fi
+    [ -n "$child" ] && kill -0 "$child" 2>/dev/null && { kill -TERM "$child"; sleep 1; kill -KILL "$child" 2>/dev/null; }
+    "$BIN" --restore-console
+    console_lock
+    if [ $fbk = 1 ] && [ -s /run/fbkeyboard.args ] && ! pidof fbkeyboard >/dev/null 2>&1; then
+        # shellcheck disable=SC2046
+        setsid fbkeyboard $(cat /run/fbkeyboard.args) >/tmp/fbkeyboard.log 2>&1 </dev/null &
+    fi
+    rm -f "$PIDF"
+    echo "== $(date): session over, console and keyboard back" >> "$LOG"
+}
+trap restore EXIT
+trap 'exit 0' TERM INT HUP
+
+echo "== $(date): cascadia-ui $*" >> "$LOG"
+"$BIN" "$@" >> "$LOG" 2>&1 &
+child=$!
+echo "$child" > "$PIDF"
+wait "$child"
+rc=$?
+echo "== exit status $rc" >> "$LOG"
+child=
+exit 0

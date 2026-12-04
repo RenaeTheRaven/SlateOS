@@ -1,0 +1,24 @@
+diff --git a/src/util/perf/cpu_trace.h b/src/util/perf/cpu_trace.h
+index cb0f8fe..3e3f72b 100644
+--- a/src/util/perf/cpu_trace.h
++++ b/src/util/perf/cpu_trace.h
+@@ -65,7 +65,9 @@ struct mesa_trace_flow {
+  *
+  *   https://github.com/android/ndk/issues/1178
+  */
+-#elif DETECT_OS_ANDROID && !defined(__cplusplus)
++/* Slate: libcutils of Android 8.1 has no atrace_init() nor
++ * atrace_get_enabled_tags() to link against (they are inline there) */
++#elif DETECT_OS_ANDROID && !defined(__cplusplus) && ANDROID_API_LEVEL >= 29
+ 
+ #include <cutils/trace.h>
+ 
+@@ -250,7 +252,7 @@ util_cpu_trace_init()
+ {
+ #if defined(HAVE_PERFETTO)
+    util_perfetto_init();
+-#elif DETECT_OS_ANDROID && !defined(__cplusplus)
++#elif DETECT_OS_ANDROID && !defined(__cplusplus) && ANDROID_API_LEVEL >= 29
+    atrace_init();
+ #endif /* HAVE_PERFETTO */
+ 

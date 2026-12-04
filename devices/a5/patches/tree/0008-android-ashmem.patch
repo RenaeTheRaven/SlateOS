@@ -1,0 +1,30 @@
+diff --git a/drivers/android/Kconfig b/drivers/android/Kconfig
+index 07aa8ae0a..ba0583d00 100644
+--- a/drivers/android/Kconfig
++++ b/drivers/android/Kconfig
+@@ -37,6 +37,16 @@ config ANDROID_BINDER_DEVICES
+ 	  created. Each binder device has its own context manager, and is
+ 	  therefore logically separated from the other devices.
+ 
++config ASHMEM
++	bool "Android anonymous shared memory (ashmem)"
++	depends on SHMEM
++	help
++	  The ashmem subsystem is Android's shared memory allocator: like
++	  POSIX SHM, with names, sizes fixed before the first mmap and
++	  unpinned ranges the kernel may reclaim.  Mainline carried it in
++	  staging until v5.17.  Android 8.1 userspace (libcutils) knows no
++	  other, so Slate OS's Android edition needs it.
++
+ config ANDROID_BINDER_IPC_SELFTEST
+ 	bool "Android Binder IPC Driver Selftest"
+ 	depends on ANDROID_BINDER_IPC
+diff --git a/drivers/android/Makefile b/drivers/android/Makefile
+index c9d3d0c99..37f73d3da 100644
+--- a/drivers/android/Makefile
++++ b/drivers/android/Makefile
+@@ -4,3 +4,4 @@ ccflags-y += -I$(src)			# needed for trace events
+ obj-$(CONFIG_ANDROID_BINDERFS)		+= binderfs.o
+ obj-$(CONFIG_ANDROID_BINDER_IPC)	+= binder.o binder_alloc.o
+ obj-$(CONFIG_ANDROID_BINDER_IPC_SELFTEST) += binder_alloc_selftest.o
++obj-$(CONFIG_ASHMEM)			+= ashmem.o

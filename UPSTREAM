@@ -1,0 +1,4 @@
+# The Project Cascadia commit this tree is built on.  fetch-upstream.sh reads it.
+url=https://github.com/rzxvx/Project-Cascadia.git
+commit=8c1a982d254c6ddbd76b9976ea00c3c5480061c9
+date=2026-11-30

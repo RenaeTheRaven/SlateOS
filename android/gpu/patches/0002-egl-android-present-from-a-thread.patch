@@ -1,0 +1,515 @@
+diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
+index aa5692a..ec618a4 100644
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -297,6 +297,9 @@ struct dri2_egl_display {
+    uint32_t front_rendering_usage;
+    bool has_native_fence_fd;
+    bool pure_swrast;
++   /* Slate: window buffers cannot be imported (gralloc.default's are
++    * ashmem); render to an image of our own and copy it out at swap */
++   bool slate_copy;
+ #endif
+ };
+ 
+@@ -372,6 +375,15 @@ struct dri2_egl_surface {
+ 
+    struct dri_image *dri_image_back;
+    struct dri_image *dri_image_front;
++   /* Slate: the back buffer when the display is in copy mode */
++   /* Slate: the back buffers when the display is in copy mode (two, taken
++    * in turn, when a thread does the copying), the window's size as its
++    * last buffer had it, and the images' own */
++   struct dri_image *slate_image[2];
++   int slate_cur;
++   int slate_w, slate_h;
++   int slate_iw, slate_ih, slate_format;
++   struct slate_presenter *slate_presenter;
+ 
+    /* Used to record all the buffers created by ANativeWindow and their ages.
+     * Allocate number of color_buffers based on query to android bufferqueue
+diff --git a/src/egl/drivers/dri2/platform_android.c b/src/egl/drivers/dri2/platform_android.c
+index 73f0ae5..b3f9542 100644
+--- a/src/egl/drivers/dri2/platform_android.c
++++ b/src/egl/drivers/dri2/platform_android.c
+@@ -31,6 +31,7 @@
+ #include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
++#include <pthread.h>
+ #include <stdbool.h>
+ #include <stdio.h>
+ #include "util/libdrm.h"
+@@ -180,6 +181,14 @@ droid_window_dequeue_buffer(struct dri2_egl_surface *dri2_surf)
+    return EGL_TRUE;
+ }
+ 
++static bool
++slate_owns(const struct dri2_egl_surface *dri2_surf,
++           const struct dri_image *image)
++{
++   return image && (image == dri2_surf->slate_image[0] ||
++                    image == dri2_surf->slate_image[1]);
++}
++
+ static EGLBoolean
+ droid_window_enqueue_buffer(_EGLDisplay *disp,
+                             struct dri2_egl_surface *dri2_surf)
+@@ -202,13 +211,273 @@ droid_window_enqueue_buffer(_EGLDisplay *disp,
+    dri2_surf->back = NULL;
+ 
+    if (dri2_surf->dri_image_back) {
+-      dri2_destroy_image(dri2_surf->dri_image_back);
++      if (!slate_owns(dri2_surf, dri2_surf->dri_image_back))
++         dri2_destroy_image(dri2_surf->dri_image_back);
+       dri2_surf->dri_image_back = NULL;
+    }
+ 
+    return EGL_TRUE;
+ }
+ 
++/*
++ * Slate OS.  The window's buffers come from gralloc.default: ashmem, which
++ * no GPU driver can import.  The surface then renders into images of the
++ * driver's own, and eglSwapBuffers copies the finished one into the buffer
++ * it queues -- what a software renderer does, with the drawing done by the
++ * GPU.  The display falls into this mode the first time an import fails.
++ *
++ * The copy reads the GPU's memory, which is write-combined: 13 ms for
++ * 1024 x 768 on the A5.  So a thread does it, and queues the buffer, while
++ * the application draws its next frame into the surface's other image.
++ * eglSwapBuffers waits for the frame before, takes a buffer from the
++ * window, waits for the GPU and hands over.  The window's buffer is not
++ * needed before that, so it is not dequeued at the start of a frame: the
++ * window allows one dequeued buffer at a time, and the thread still has it.
++ * debug.slate.egl.sync=1: the copy in eglSwapBuffers itself, one image.
++ */
++struct slate_presenter {
++   pthread_t thread;
++   pthread_mutex_t lock;
++   pthread_cond_t cond;
++   bool busy, stop;
++   struct ANativeWindow *window;
++   struct ANativeWindowBuffer *buffer;
++   const uint8_t *src;
++   int stride, w, h;
++};
++
++static const gralloc_module_t *
++slate_gralloc(void)
++{
++   static const gralloc_module_t *gr;
++
++   if (!gr) {
++      const hw_module_t *mod = NULL;
++
++      if (hw_get_module(GRALLOC_HARDWARE_MODULE_ID, &mod) || !mod) {
++         _eglLog(_EGL_WARNING, "slate: no gralloc module to lock buffers with");
++         return NULL;
++      }
++      gr = (const gralloc_module_t *)mod;
++   }
++   return gr;
++}
++
++static void
++slate_copy_rows(struct ANativeWindowBuffer *buf, const uint8_t *src,
++                int stride, int w, int h)
++{
++   const gralloc_module_t *gr = slate_gralloc();
++   void *dst = NULL;
++
++   if (!gr || !src)
++      return;
++   if (gr->lock(gr, buf->handle, GRALLOC_USAGE_SW_WRITE_OFTEN, 0, 0, w, h,
++                &dst) == 0 && dst) {
++      const int dst_stride = buf->stride * 4;
++
++      if (stride == dst_stride) {
++         memcpy(dst, src, (size_t)stride * (h - 1) + (size_t)w * 4);
++      } else {
++         for (int y = 0; y < h; y++)
++            memcpy((uint8_t *)dst + (size_t)y * dst_stride,
++                   src + (size_t)y * stride, (size_t)w * 4);
++      }
++      gr->unlock(gr, buf->handle);
++   } else {
++      _eglLog(_EGL_WARNING, "slate: gralloc lock failed");
++   }
++}
++
++static void *
++slate_presenter_thread(void *arg)
++{
++   struct slate_presenter *p = arg;
++
++   pthread_setname_np(pthread_self(), "slate-present");
++   pthread_mutex_lock(&p->lock);
++   for (;;) {
++      while (!p->busy && !p->stop)
++         pthread_cond_wait(&p->cond, &p->lock);
++      if (!p->busy)
++         break;
++      pthread_mutex_unlock(&p->lock);
++
++      slate_copy_rows(p->buffer, p->src, p->stride, p->w, p->h);
++      if (ANativeWindow_queueBuffer(p->window, p->buffer, -1))
++         _eglLog(_EGL_WARNING, "slate: queueBuffer failed");
++
++      pthread_mutex_lock(&p->lock);
++      p->busy = false;
++      pthread_cond_broadcast(&p->cond);
++   }
++   pthread_mutex_unlock(&p->lock);
++   return NULL;
++}
++
++/* the frame handed over before is in its buffer and queued */
++static void
++slate_presenter_wait(struct dri2_egl_surface *dri2_surf)
++{
++   struct slate_presenter *p = dri2_surf->slate_presenter;
++
++   if (!p)
++      return;
++   pthread_mutex_lock(&p->lock);
++   while (p->busy)
++      pthread_cond_wait(&p->cond, &p->lock);
++   pthread_mutex_unlock(&p->lock);
++}
++
++static struct slate_presenter *
++slate_presenter_get(struct dri2_egl_surface *dri2_surf)
++{
++   static int sync_mode = -1;
++   struct slate_presenter *p = dri2_surf->slate_presenter;
++
++   if (p)
++      return p;
++   if (sync_mode < 0) {
++      char value[PROPERTY_VALUE_MAX] = "";
++
++      property_get("debug.slate.egl.sync", value, "0");
++      sync_mode = value[0] == '1';
++   }
++   if (sync_mode || !slate_gralloc())
++      return NULL;
++   p = calloc(1, sizeof(*p));
++   if (!p)
++      return NULL;
++   pthread_mutex_init(&p->lock, NULL);
++   pthread_cond_init(&p->cond, NULL);
++   p->window = dri2_surf->window;
++   if (pthread_create(&p->thread, NULL, slate_presenter_thread, p)) {
++      free(p);
++      return NULL;
++   }
++   dri2_surf->slate_presenter = p;
++   return p;
++}
++
++static void
++slate_presenter_destroy(struct dri2_egl_surface *dri2_surf)
++{
++   struct slate_presenter *p = dri2_surf->slate_presenter;
++
++   if (!p)
++      return;
++   pthread_mutex_lock(&p->lock);
++   p->stop = true;
++   pthread_cond_broadcast(&p->cond);
++   pthread_mutex_unlock(&p->lock);
++   pthread_join(p->thread, NULL);
++   pthread_mutex_destroy(&p->lock);
++   pthread_cond_destroy(&p->cond);
++   free(p);
++   dri2_surf->slate_presenter = NULL;
++}
++
++static void
++slate_destroy_images(struct dri2_egl_surface *dri2_surf)
++{
++   slate_presenter_wait(dri2_surf);
++   for (int i = 0; i < 2; i++) {
++      if (dri2_surf->slate_image[i]) {
++         if (dri2_surf->dri_image_back == dri2_surf->slate_image[i])
++            dri2_surf->dri_image_back = NULL;
++         dri2_destroy_image(dri2_surf->slate_image[i]);
++         dri2_surf->slate_image[i] = NULL;
++      }
++   }
++}
++
++/* the image this frame is drawn into, of the window's size */
++static struct dri_image *
++slate_back_image(struct dri2_egl_surface *dri2_surf, unsigned int format)
++{
++   struct dri2_egl_display *dri2_dpy =
++      dri2_egl_display(dri2_surf->base.Resource.Display);
++   const int w = dri2_surf->slate_w, h = dri2_surf->slate_h;
++   const int i = dri2_surf->slate_cur;
++
++   if (dri2_surf->slate_iw != w || dri2_surf->slate_ih != h ||
++       dri2_surf->slate_format != (int)format) {
++      slate_destroy_images(dri2_surf);
++      dri2_surf->slate_iw = w;
++      dri2_surf->slate_ih = h;
++      dri2_surf->slate_format = format;
++   }
++   if (!dri2_surf->slate_image[i])
++      dri2_surf->slate_image[i] = dri_create_image(
++         dri2_dpy->dri_screen_render_gpu, w, h, format, NULL, 0, 0, NULL);
++   return dri2_surf->slate_image[i];
++}
++
++/* eglSwapBuffers in copy mode: the finished image into a buffer of the
++ * window, and the buffer queued */
++static void
++slate_present(_EGLDisplay *disp, struct dri2_egl_surface *dri2_surf)
++{
++   struct slate_presenter *p = slate_presenter_get(dri2_surf);
++   _EGLContext *ctx = _eglGetCurrentContext();
++   struct dri2_egl_context *dri2_ctx = ctx ? dri2_egl_context(ctx) : NULL;
++   struct dri_image *image = dri2_surf->dri_image_back;
++   struct ANativeWindowBuffer *buf;
++   const uint8_t *src = NULL;
++   void *trans = NULL;
++   int stride = 0, w, h;
++
++   /* the thread has the window's one buffer until it has queued it */
++   slate_presenter_wait(dri2_surf);
++   if (!dri2_surf->buffer && !droid_window_dequeue_buffer(dri2_surf)) {
++      _eglLog(_EGL_WARNING, "slate: could not dequeue a buffer to present in");
++      dri2_surf->base.Lost = EGL_TRUE;
++      dri2_surf->dri_image_back = NULL;
++      return;
++   }
++   buf = dri2_surf->buffer;
++   if (dri2_surf->in_fence_fd >= 0)
++      sync_wait(dri2_surf->in_fence_fd, -1);
++   close_in_fence_fd(dri2_surf);
++   dri2_surf->slate_w = buf->width;
++   dri2_surf->slate_h = buf->height;
++   w = MIN2(buf->width, dri2_surf->slate_iw);
++   h = MIN2(buf->height, dri2_surf->slate_ih);
++
++   /* The map flushes the frame and waits for the GPU.  What it returns is
++    * the image's memory itself, mapped for as long as the image lives, and
++    * unmapping a read does nothing to it: so it is unmapped here, by the
++    * thread that has the context, and read after. */
++   if (dri2_ctx && image && w > 0 && h > 0) {
++      src = dri2_map_image(dri2_ctx->dri_context, image, 0, 0, w, h,
++                           __DRI_IMAGE_TRANSFER_READ, &stride, &trans);
++      if (src)
++         dri2_unmap_image(dri2_ctx->dri_context, image, trans);
++      else
++         _eglLog(_EGL_WARNING, "slate: the back image did not map");
++   }
++
++   if (p) {
++      pthread_mutex_lock(&p->lock);
++      p->buffer = buf;
++      p->src = src;
++      p->stride = stride;
++      p->w = w;
++      p->h = h;
++      p->busy = true;
++      pthread_cond_broadcast(&p->cond);
++      pthread_mutex_unlock(&p->lock);
++      /* the thread's now, and the next frame goes to the other image */
++      dri2_surf->buffer = NULL;
++      dri2_surf->back = NULL;
++      dri2_surf->dri_image_back = NULL;
++      dri2_surf->slate_cur ^= 1;
++   } else {
++      slate_copy_rows(buf, src, stride, w, h);
++      droid_window_enqueue_buffer(disp, dri2_surf);
++   }
++}
++
+ static void
+ droid_window_cancel_buffer(struct dri2_egl_surface *dri2_surf)
+ {
+@@ -393,6 +662,9 @@ droid_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+    struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
+ 
+    if (dri2_surf->base.Type == EGL_WINDOW_BIT) {
++      /* (the thread still has the window) */
++      slate_presenter_destroy(dri2_surf);
++
+       if (dri2_surf->buffer)
+          droid_window_cancel_buffer(dri2_surf);
+ 
+@@ -402,9 +674,11 @@ droid_destroy_surface(_EGLDisplay *disp, _EGLSurface *surf)
+    if (dri2_surf->dri_image_back) {
+       _eglLog(_EGL_DEBUG, "%s : %d : destroy dri_image_back", __func__,
+               __LINE__);
+-      dri2_destroy_image(dri2_surf->dri_image_back);
++      if (!slate_owns(dri2_surf, dri2_surf->dri_image_back))
++         dri2_destroy_image(dri2_surf->dri_image_back);
+       dri2_surf->dri_image_back = NULL;
+    }
++   slate_destroy_images(dri2_surf);
+ 
+    if (dri2_surf->dri_image_front) {
+       _eglLog(_EGL_DEBUG, "%s : %d : destroy dri_image_front", __func__,
+@@ -445,6 +719,15 @@ update_buffers(struct dri2_egl_surface *dri2_surf)
+    if (dri2_surf->base.Type != EGL_WINDOW_BIT)
+       return 0;
+ 
++   /* Slate, copy mode: the window's buffer is taken at eglSwapBuffers
++    * (slate_present); until then the window is as large as it last was */
++   if (!dri2_surf->buffer && dri2_surf->slate_w > 0 &&
++       dri2_egl_display(dri2_surf->base.Resource.Display)->slate_copy) {
++      dri2_surf->base.Width = dri2_surf->slate_w;
++      dri2_surf->base.Height = dri2_surf->slate_h;
++      return 0;
++   }
++
+    /* try to dequeue the next back buffer */
+    if (!dri2_surf->buffer && !droid_window_dequeue_buffer(dri2_surf)) {
+       _eglLog(_EGL_WARNING, "Could not dequeue buffer from native window");
+@@ -494,27 +777,44 @@ get_front_bo(struct dri2_egl_surface *dri2_surf, unsigned int format)
+ }
+ 
+ static int
+-get_back_bo(struct dri2_egl_surface *dri2_surf)
++get_back_bo(struct dri2_egl_surface *dri2_surf, unsigned int format)
+ {
+    _EGLDisplay *disp = dri2_surf->base.Resource.Display;
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
+ 
+    if (dri2_surf->dri_image_back)
+       return 0;
+ 
+    if (dri2_surf->base.Type == EGL_WINDOW_BIT) {
+-      if (!dri2_surf->buffer) {
++      if (!dri2_surf->buffer &&
++          !(dri2_dpy->slate_copy && dri2_surf->slate_w > 0)) {
+          _eglLog(_EGL_WARNING, "Could not get native buffer");
+          return -1;
+       }
+ 
+-      dri2_surf->dri_image_back =
+-         droid_create_image_from_native_buffer(disp, dri2_surf->buffer, NULL);
+-      if (!dri2_surf->dri_image_back) {
+-         _eglLog(_EGL_WARNING, "failed to create DRI image from FD");
+-         return -1;
++      if (!dri2_dpy->slate_copy) {
++         dri2_surf->dri_image_back =
++            droid_create_image_from_native_buffer(disp, dri2_surf->buffer, NULL);
++         if (!dri2_surf->dri_image_back) {
++            _eglLog(_EGL_INFO, "slate: window buffers are not dma-bufs; "
++                               "rendering to an image and copying at swap");
++            dri2_dpy->slate_copy = true;
++         }
++      }
++      if (dri2_dpy->slate_copy) {
++         if (dri2_surf->buffer) {
++            dri2_surf->slate_w = dri2_surf->buffer->width;
++            dri2_surf->slate_h = dri2_surf->buffer->height;
++         }
++         dri2_surf->dri_image_back = slate_back_image(dri2_surf, format);
++         if (!dri2_surf->dri_image_back) {
++            _eglLog(_EGL_WARNING, "slate: no back image");
++            return -1;
++         }
++         close_in_fence_fd(dri2_surf);
++      } else {
++         handle_in_fence_fd(dri2_surf, dri2_surf->dri_image_back);
+       }
+-
+-      handle_in_fence_fd(dri2_surf, dri2_surf->dri_image_back);
+ 
+    } else if (dri2_surf->base.Type == EGL_PBUFFER_BIT) {
+       /* The EGL 1.5 spec states that pbuffers are single-buffered.
+@@ -560,7 +860,7 @@ droid_image_get_buffers(struct dri_drawable *driDrawable, unsigned int format,
+       return 0;
+ 
+    if (_eglSurfaceInSharedBufferMode(&dri2_surf->base)) {
+-      if (get_back_bo(dri2_surf) < 0)
++      if (get_back_bo(dri2_surf, format) < 0)
+          return 0;
+ 
+       /* We have dri_image_back because this is a window surface and
+@@ -585,7 +885,7 @@ droid_image_get_buffers(struct dri_drawable *driDrawable, unsigned int format,
+    }
+ 
+    if (buffer_mask & __DRI_IMAGE_BUFFER_BACK) {
+-      if (get_back_bo(dri2_surf) < 0)
++      if (get_back_bo(dri2_surf, format) < 0)
+          return 0;
+ 
+       if (dri2_surf->dri_image_back) {
+@@ -654,8 +954,12 @@ droid_swap_buffers(_EGLDisplay *disp, _EGLSurface *draw)
+        * a callback to ANativeWindow_dequeueBuffer, in which case
+        * dri2_surf->buffer remains null.
+        */
+-      if (dri2_surf->buffer)
++      if (dri2_dpy->slate_copy && dri2_surf->base.Type == EGL_WINDOW_BIT &&
++          slate_owns(dri2_surf, dri2_surf->dri_image_back)) {
++         slate_present(disp, dri2_surf);
++      } else if (dri2_surf->buffer) {
+          droid_window_enqueue_buffer(disp, dri2_surf);
++      }
+ 
+       dri_invalidate_drawable(dri2_surf->dri_drawable);
+    }
+@@ -857,6 +1161,47 @@ droid_add_configs_for_visuals(_EGLDisplay *disp)
+          has_rgba = true;
+    }
+ 
++   /* Slate OS.  A driver without RGB565 render targets (the SGX's has none)
++    * still has to offer configs that say 5-6-5: GLSurfaceView's classic
++    * chooser, and many games written against it, take only a config whose
++    * sizes are exactly 5, 6, 5 and 0, pass eglCreateContext a null config
++    * when there is none, and die of the exception.  These render into the
++    * RGBX8888 configs (more bits than asked for, which EGL allows) and their
++    * windows are RGBX_8888.
++    */
++   if (!format_count[2]) {
++      unsigned int added = 0;
++
++      for (int j = 0; dri2_dpy->driver_configs[j]; j++) {
++         const struct gl_config *gl_config =
++            (struct gl_config *)dri2_dpy->driver_configs[j];
++
++         if (gl_config->color_format != PIPE_FORMAT_RGBX8888_UNORM)
++            continue;
++
++         const EGLint config_attrs[] = {
++            EGL_NATIVE_VISUAL_ID,           HAL_PIXEL_FORMAT_RGBX_8888,
++            EGL_NATIVE_VISUAL_TYPE,         HAL_PIXEL_FORMAT_RGBX_8888,
++            EGL_FRAMEBUFFER_TARGET_ANDROID, EGL_TRUE,
++            EGL_RECORDABLE_ANDROID,         EGL_TRUE,
++            EGL_RED_SIZE,                   5,
++            EGL_GREEN_SIZE,                 6,
++            EGL_BLUE_SIZE,                  5,
++            EGL_ALPHA_SIZE,                 0,
++            EGL_BUFFER_SIZE,                16,
++            EGL_NONE,
++         };
++
++         if (dri2_add_config(disp, dri2_dpy->driver_configs[j],
++                             EGL_WINDOW_BIT | EGL_PBUFFER_BIT, config_attrs))
++            added++;
++      }
++      format_count[2] = added;
++      if (added)
++         _eglLog(_EGL_INFO, "slate: %u RGB565 configs rendered as RGBX8888",
++                 added);
++   }
++
+    for (int i = 0; i < ARRAY_SIZE(format_count); i++) {
+       if (!format_count[i]) {
+          _eglLog(_EGL_DEBUG, "No DRI config supports native format 0x%x",
+@@ -934,7 +1279,8 @@ droid_display_shared_buffer(struct dri_drawable *driDrawable, int fence_fd,
+       dri2_surf->back = NULL;
+ 
+       if (dri2_surf->dri_image_back) {
+-         dri2_destroy_image(dri2_surf->dri_image_back);
++         if (!slate_owns(dri2_surf, dri2_surf->dri_image_back))
++            dri2_destroy_image(dri2_surf->dri_image_back);
+          dri2_surf->dri_image_back = NULL;
+       }
+ 

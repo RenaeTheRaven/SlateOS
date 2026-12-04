@@ -1,0 +1,24 @@
+diff --git a/runtime/mem_map.cc b/runtime/mem_map.cc
+index 7b41608..a03acf7 100644
+--- a/runtime/mem_map.cc
++++ b/runtime/mem_map.cc
+@@ -417,6 +417,19 @@ MemMap* MemMap::MapFileAtAddress(uint8_t* expected_ptr,
+     flags |= MAP_FIXED;
+   } else {
+     CHECK_EQ(0, flags & MAP_FIXED);
++#ifndef __ANDROID__
++    // Slate OS (host tools only): a build machine's kernel may move a file
++    // mapping of 2 MB or more to a huge-page boundary even though an address
++    // was asked for (ext4 with large folios, Linux 6.7 and later), and
++    // dex2oat then cannot load boot-framework.art where it was linked.
++    // MAP_FIXED_NOREPLACE (Linux 4.17; older kernels ignore the bit and take
++    // the address as the hint it was) places the mapping exactly there or
++    // fails -- it never replaces one that exists, which is all this branch
++    // promises.
++    if (expected_ptr != nullptr) {
++      flags |= 0x100000;  // MAP_FIXED_NOREPLACE
++    }
++#endif
+     // Don't bother checking for an overlapping region here. We'll
+     // check this if required after the fact inside CheckMapRequest.
+   }

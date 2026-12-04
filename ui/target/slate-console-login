@@ -1,0 +1,25 @@
+#!/bin/sh
+# slate-console-login -- who gets the console's shell (getty runs this on
+# the glass: stage 2's glass wrapper).  docs/SECURITY.md.
+#
+#   no administrator          root, as before (login -f root)
+#   an administrator          login asks for the password (user root) --
+#                             unless Slate OS's Terminal checked it a moment
+#                             ago and left /run/slate/console-unlock (root's,
+#                             in a 0700 directory): then root at once
+#
+# ssh (developer keys) and the USB console are not this: docs/SECURITY.md.
+T=/run/slate/console-unlock
+[ -s /etc/slate/admin ] || exec /bin/login -f root
+/usr/local/bin/slate-admin apply-shadow 2>/dev/null
+if [ -f "$T" ] && [ ! -L "$T" ] && [ "$(stat -c %u "$T")" = 0 ]; then
+    t=$(cat "$T" 2>/dev/null)
+    rm -f "$T"
+    now=$(cut -d. -f1 /proc/uptime)
+    case "$t" in ''|*[!0-9]*) t=0 ;; esac
+    [ $((now - t)) -le 30 ] && exec /bin/login -f root
+fi
+rm -f "$T"
+printf '\nSlate OS: the console needs the administrator password (user root).\n'
+printf 'Slate OS again: cascadia-ui-session.  Forgotten it? docs/SECURITY.md, recovery.\n\n'
+exec /bin/login root

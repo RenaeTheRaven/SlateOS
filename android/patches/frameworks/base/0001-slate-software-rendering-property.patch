@@ -1,0 +1,18 @@
+diff --git a/core/java/android/view/ThreadedRenderer.java b/core/java/android/view/ThreadedRenderer.java
+index 489de565..900d1fff 100644
+--- a/core/java/android/view/ThreadedRenderer.java
++++ b/core/java/android/view/ThreadedRenderer.java
+@@ -246,6 +246,13 @@ public final class ThreadedRenderer {
+         if (sSupportsOpenGL != null) {
+             return sSupportsOpenGL.booleanValue();
+         }
++        // Slate OS: a device with no GLES 2 driver.  Windows are then drawn
++        // by Skia on the CPU into their surfaces, as on the emulator without
++        // a GPU, and SurfaceFlinger composes them with whatever EGL there is.
++        if (SystemProperties.getBoolean("ro.slate.sw_render", false)) {
++            sSupportsOpenGL = false;
++            return false;
++        }
+         if (SystemProperties.getInt("ro.kernel.qemu", 0) == 0) {
+             // Device is not an emulator.
+             sSupportsOpenGL = true;

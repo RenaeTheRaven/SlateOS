@@ -1,0 +1,106 @@
+#!/bin/sh
+# slate-web-session ID PACKAGE_CONF -- a web app, full screen (docs/WEB.md).
+#
+# Slate OS's UI runs this, as root, for an installed app whose manifest says
+# type=web -- never a script from the package.  It starts Xorg on the
+# framebuffer (root) and slate-web as the user slate, with no_new_privs.
+#
+# What the app may reach: /etc/slate/web/ID.conf if an administrator set it
+# (Settings > Security > Web restrictions; root's, apps cannot change it),
+# else the package's own app.conf.
+#
+# The web runtime (WebKitGTK 4.1, Xorg, GStreamer, slate-web) is one
+# read-only image in RAM, mounted at /opt/slate-web by slate-web-runtime,
+# which takes only the image this Slate OS was built for.  It is the only
+# place a web app runs from: nothing over the network, nothing from the build
+# machine.  Without it: exit 3, and the UI says so.  Nothing is written to
+# the flash.
+set -u
+ID=${1:?id}
+PKG=${2:?package conf}
+case "$ID" in ''|*[!a-z0-9-]*) echo "bad id" >&2; exit 2 ;; esac
+CONF=/etc/slate/web/$ID.conf
+[ -f "$CONF" ] || CONF=$PKG
+T=/opt/slate-web
+OV=/run/slate-web
+log() { echo "slate-web-session: $*"; }
+
+if [ ! -x "$T/usr/local/bin/slate-web" ]; then
+    # kept in RAM but not mounted (a session that died mid-way): mount it again
+    [ -f /var/lib/slate-web/runtime.sqfs ] && /usr/local/bin/slate-web-runtime install /var/lib/slate-web/runtime.sqfs >/dev/null 2>&1
+    [ -x "$T/usr/local/bin/slate-web" ] || { log "no web runtime (slate-web-runtime status; docs/WEB.md)"; exit 3; }
+fi
+
+stop() {
+    trap - EXIT TERM INT HUP
+    # (busybox pkill -x misses these; pidof does not)
+    for p in svkbd-mobile-intl slate-web WebKitWebProcess WebKitNetworkProcess Xorg; do
+        pids=$(pidof "$p") && kill $pids 2>/dev/null
+    done
+    sleep 1
+    for p in slate-web WebKitWebProcess WebKitNetworkProcess Xorg; do
+        pids=$(pidof "$p") && kill -9 $pids 2>/dev/null
+    done
+    for d in etc/asound.conf etc/resolv.conf etc/passwd etc/group etc/X11/xorg.conf.d usr/local/bin/slate-runas app.conf \
+             home var/lib/xkb var/tmp tmp run dev/pts dev proc sys; do
+        umount "$T/$d" 2>/dev/null
+    done
+    umount "$OV" 2>/dev/null
+    chmod 660 /dev/fb0 2>/dev/null
+}
+stop
+trap stop EXIT
+trap 'exit 0' TERM INT HUP
+mkdir -p "$OV"
+mount -t tmpfs -o size=8m,mode=755 slate-web "$OV"
+mkdir -p "$OV/xorg.conf.d"
+for d in dev dev/pts proc sys; do mount --bind "/$d" "$T/$d"; done
+# the tree is read only: what it writes goes to RAM, bound over it
+for d in tmp var/tmp run var/lib/xkb; do mount -t tmpfs -o size=96m,mode=1777 "web-${d##*/}" "$T/$d"; done
+# the app's own data (cookies: a sign-in) is Slate OS's /home/slate, kept as all app data is
+mkdir -p /home/slate/data/"$ID"/web
+chown -R slate:slate /home/slate/data/"$ID"
+mount --bind /home "$T/home"
+cp "$T/etc/passwd" "$OV/passwd"
+cp "$T/etc/group" "$OV/group"
+grep '^slate:' /etc/passwd >> "$OV/passwd"
+grep '^slate:' /etc/group >> "$OV/group"
+cp /etc/resolv.conf "$OV/resolv.conf"
+cp "$CONF" "$OV/app.conf"
+cp /usr/local/bin/slate-runas "$OV/slate-runas"
+for f in passwd group resolv.conf; do mount --bind "$OV/$f" "$T/etc/$f"; done
+# the iPad's sound card as ALSA's default, mixed (Slate OS's own, read only)
+if [ -f /etc/asound.conf ] && [ -f "$T/etc/asound.conf" ]; then
+    mount --bind /etc/asound.conf "$T/etc/asound.conf" && mount -o remount,bind,ro "$T/etc/asound.conf"
+fi
+mount --bind "$OV/app.conf" "$T/app.conf"
+mount --bind "$OV/slate-runas" "$T/usr/local/bin/slate-runas"
+# no udev in there: the touchscreen named outright, through evdev
+ts=$(for e in /sys/class/input/event*; do grep -qi touch "$e/device/name" 2>/dev/null && echo "/dev/input/${e##*/}"; done | head -n 1)
+printf '%s\n' 'Section "ServerLayout"' '  Identifier "slate"' '  Screen "screen"' '  InputDevice "touch" "CorePointer"' 'EndSection' \
+    'Section "Device"' '  Identifier "fb"' '  Driver "fbdev"' '  Option "fbdev" "/dev/fb0"' 'EndSection' \
+    'Section "Screen"' '  Identifier "screen"' '  Device "fb"' 'EndSection' \
+    'Section "InputDevice"' '  Identifier "touch"' '  Driver "evdev"' "  Option \"Device\" \"$ts\"" 'EndSection' \
+    'Section "ServerFlags"' '  Option "AutoAddDevices" "false"' '  Option "BlankTime" "0"' 'EndSection' \
+    'Section "Module"' '  Disable "glx"' 'EndSection' > "$OV/xorg.conf.d/10-slate.conf"
+mount --bind "$OV/xorg.conf.d" "$T/etc/X11/xorg.conf.d"
+
+chroot "$T" /usr/bin/Xorg :0 vt1 -nolisten tcp -s 0 -nocursor -logfile /tmp/Xorg.log >/dev/null 2>&1 &
+n=0
+while [ ! -S "$T/tmp/.X11-unix/X0" ] && [ $n -lt 50 ]; do sleep 0.2; n=$((n + 1)); done
+log "$ID: Xorg up; slate-web as slate, $(sed -n 's/^allow=//p' "$OV/app.conf" | wc -w) allowed hosts ($CONF)"
+# a test run (root's file: ui/scripts/web-standalone-test.sh): stats in the log,
+# another allowed start page, playback without a tap
+TEST= ERR=/dev/stderr
+if [ -f /run/slate-web.test ]; then
+    ERR=/run/slate-web.test.log
+    u=$(sed -n 's/^url=//p' /run/slate-web.test | head -n 1)
+    TEST="SLATE_WEB_STATS=1 SLATE_WEB_PLAY=1 SLATE_WEB_START=$u"
+    log "$ID: test run ($u)"
+fi
+# shellcheck disable=SC2086
+chroot "$T" /usr/local/bin/slate-runas "$(id -u slate)" "$(id -g slate)" "$(id -G slate | tr ' ' ',')" \
+    /usr/bin/env -i HOME=/home/slate SLATE_DATA=/home/slate/data/"$ID" DISPLAY=:0 PATH=/usr/bin:/bin \
+    WEBKIT_DISABLE_COMPOSITING_MODE=1 GDK_BACKEND=x11 $TEST /usr/local/bin/slate-web /app.conf \
+    2>>"$ERR" &
+wait $!

@@ -1,0 +1,15 @@
+diff --git a/services/core/java/com/android/server/net/NetworkPolicyManagerService.java b/services/core/java/com/android/server/net/NetworkPolicyManagerService.java
+index 5159c70e..5c2a8ec3 100644
+--- a/services/core/java/com/android/server/net/NetworkPolicyManagerService.java
++++ b/services/core/java/com/android/server/net/NetworkPolicyManagerService.java
+@@ -652,6 +652,10 @@ public class NetworkPolicyManagerService extends INetworkPolicyManager.Stub {
+             Process.setThreadPriority(Process.THREAD_PRIORITY_FOREGROUND);
+             if (!isBandwidthControlEnabled()) {
+                 Slog.w(TAG, "bandwidth controls disabled, unable to enforce policy");
++                // Slate OS: a kernel without xt_qtaguid.  Without this the
++                // latch is never released and system_server's main thread
++                // sits in systemReady() for its full 30 s at every boot.
++                initCompleteSignal.countDown();
+                 return;
+             }
+ 

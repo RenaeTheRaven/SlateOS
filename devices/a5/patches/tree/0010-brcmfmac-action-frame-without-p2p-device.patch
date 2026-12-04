@@ -1,0 +1,81 @@
+brcmfmac: action frames without a P2P device interface
+
+brcmf_p2p_send_action_frame() and the three functions under it take the
+interface from p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif.  It is NULL until
+user space creates a P2P device.  Android 8.1's wpa_supplicant transmits
+public action frames on wlan0 without one; on a social channel (1, 6, 11)
+the first dereference is in the "validate channel and p2p ies" test:
+
+  Unable to handle kernel paging request at virtual address 00001214
+  PC is at brcmf_p2p_send_action_frame+0x26c/0xae4   Comm: wpa_supplicant
+
+(iPad 2, 2026-12-03: the tablet reset into iOS.)  Use the primary
+interface when there is no P2P device, and search for a peer's channel
+only when there is one.
+
+diff --git a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/p2p.c b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/p2p.c
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmfmac/p2p.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmfmac/p2p.c
+@@ -1265,6 +1265,19 @@
+ 	return true;
+ }
+ 
++/*
++ * The interface action frames go out on: the P2P device if there is one,
++ * else the primary interface.  wpa_supplicant sends public action frames
++ * on wlan0 without ever creating a P2P device (Android 8.1 does, when a
++ * neighbour's device probes it), and every user below dereferenced NULL.
++ */
++static struct brcmf_cfg80211_vif *brcmf_p2p_af_vif(struct brcmf_p2p_info *p2p)
++{
++	struct brcmf_cfg80211_vif *vif = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
++
++	return vif ? vif : p2p->bss_idx[P2PAPI_BSSCFG_PRIMARY].vif;
++}
++
+ /**
+  * brcmf_p2p_abort_action_frame() - abort action frame.
+  *
+@@ -1280,7 +1293,9 @@
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+-	vif = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
++	vif = brcmf_p2p_af_vif(p2p);
++	if (!vif)
++		return -ENODEV;
+ 	err = brcmf_fil_bsscfg_data_set(vif->ifp, "actframe_abort", &int_val,
+ 					sizeof(s32));
+ 	if (err)
+@@ -1351,7 +1366,9 @@
+ 	 * if not (sa addr > da addr),
+ 	 * this device will process gon request and drop gon req of peer.
+ 	 */
+-	ifp = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif->ifp;
++	if (!brcmf_p2p_af_vif(p2p))
++		return false;
++	ifp = brcmf_p2p_af_vif(p2p)->ifp;
+ 	if (memcmp(mac, ifp->mac_addr, ETH_ALEN) < 0) {
+ 		brcmf_dbg(INFO, "Block transmit gon req !!!\n");
+ 		p2p->block_gon_req_tx = true;
+@@ -1557,7 +1574,11 @@
+ 	if (p2p_af->subtype == P2P_AF_PRESENCE_RSP)
+ 		vif = p2p->bss_idx[P2PAPI_BSSCFG_CONNECTION].vif;
+ 	else
+-		vif = p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif;
++		vif = brcmf_p2p_af_vif(p2p);
++	if (!vif) {
++		err = -ENODEV;
++		goto exit;
++	}
+ 
+ 	err = brcmf_fil_bsscfg_data_set(vif->ifp, "actframe", af_params,
+ 					sizeof(*af_params));
+@@ -1826,6 +1847,7 @@
+ 	/* validate channel and p2p ies */
+ 	if (config_af_params.search_channel &&
+ 	    IS_P2P_SOCIAL_CHANNEL(le32_to_cpu(af_params->channel)) &&
++	    p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif &&
+ 	    p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif->saved_ie.probe_req_ie_len) {
+ 		afx_hdl = &p2p->afx_hdl;
+ 		afx_hdl->peer_listen_chan = le32_to_cpu(af_params->channel);

@@ -1,0 +1,104 @@
+diff --git a/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp b/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp
+index dcb2913..b35dfea 100644
+--- a/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp
++++ b/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.cpp
+@@ -70,6 +70,30 @@ static bool hwcHasApiVersion(const hwc_composer_device_1_t* hwc,
+ 
+ // ---------------------------------------------------------------------------
+ 
++// Slate: hwcomposer.k93 composes on the CPU, and gralloc.default's handle
++// does not say what is in a buffer.  The layer's reserved bytes do (the
++// same structure is in device/slate/k93/hwcomposer/hwcomposer.cpp).  The
++// framebuffer target needs none: it is the screen's size, RGBA_8888.
++#ifndef __LP64__
++static void slateLayerInfo(hwc_layer_1_t* l, const sp<GraphicBuffer>& b, bool dim) {
++    struct { uint16_t width, height, stride, magic; uint32_t format; } info;
++    memset(&info, 0, sizeof(info));
++    if (dim) {
++        info.magic = 0x51D1;
++    } else if (b != 0 && b->handle != 0) {
++        info.width = b->getWidth();
++        info.height = b->getHeight();
++        info.stride = b->getStride();
++        info.format = b->getPixelFormat();
++        info.magic = 0x51A7;
++    }
++    static_assert(sizeof(info) <= sizeof(l->reserved), "hwc_layer_1_t::reserved");
++    memcpy(l->reserved, &info, sizeof(info));
++}
++#else
++static void slateLayerInfo(hwc_layer_1_t*, const sp<GraphicBuffer>&, bool) {}
++#endif
++
+ struct HWComposer::cb_context {
+     struct callbacks : public hwc_procs_t {
+         // these are here to facilitate the transition when adding
+@@ -1078,7 +1102,14 @@ public:
+         getLayer()->compositionType = HWC_SIDEBAND;
+         getLayer()->sidebandStream = stream->handle();
+     }
++    virtual void setSlateDim() {
++        // a dim layer has no buffer: black at the layer's plane alpha.
++        // Whatever setGeometry decided about HWC_SKIP_LAYER stands.
++        getLayer()->handle = 0;
++        slateLayerInfo(getLayer(), NULL, true);
++    }
+     virtual void setBuffer(const sp<GraphicBuffer>& buffer) {
++        slateLayerInfo(getLayer(), buffer, false);
+         if (buffer == 0 || buffer->handle == 0) {
+             getLayer()->compositionType = HWC_FRAMEBUFFER;
+             getLayer()->flags |= HWC_SKIP_LAYER;
+diff --git a/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.h b/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.h
+index 4bc63bb..3cd529b 100644
+--- a/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.h
++++ b/services/surfaceflinger/DisplayHardware/HWComposer_hwc1.h
+@@ -175,6 +175,7 @@ public:
+         virtual void setSurfaceDamage(const Region& reg) = 0;
+         virtual void setSidebandStream(const sp<NativeHandle>& stream) = 0;
+         virtual void setBuffer(const sp<GraphicBuffer>& buffer) = 0;
++        virtual void setSlateDim() = 0;
+         virtual void setAcquireFenceFd(int fenceFd) = 0;
+         virtual void setPlaneAlpha(uint8_t alpha) = 0;
+         virtual void onDisplayed() = 0;
+diff --git a/services/surfaceflinger/Layer.cpp b/services/surfaceflinger/Layer.cpp
+index 038ece2..050f256 100755
+--- a/services/surfaceflinger/Layer.cpp
++++ b/services/surfaceflinger/Layer.cpp
+@@ -968,6 +968,9 @@ void Layer::setPerFrameData(const sp<const DisplayDevice>& hw,
+ 
+     if (mSidebandStream.get()) {
+         layer.setSidebandStream(mSidebandStream);
++    } else if (mActiveBuffer == nullptr && !strcmp(getTypeId(), "LayerDim")) {
++        // Slate: the composer darkens by itself (hwcomposer.k93)
++        layer.setSlateDim();
+     } else {
+         // NOTE: buffer can be NULL if the client never drew into this
+         // layer yet, or if we ran out of memory
+@@ -2023,6 +2026,14 @@ void Layer::useSurfaceDamage() {
+         surfaceDamageRegion = Region::INVALID_REGION;
+     } else {
+         surfaceDamageRegion = mSurfaceFlingerConsumer->getSurfaceDamage();
++        // Slate: a buffer's damage is relative to the buffer queued just
++        // before it.  If that one was never latched, or this is not a new
++        // buffer at all, anything may differ from what is on the screen.
++        const uint64_t frame = mCurrentFrameNumber;
++        if (frame != mSlateDamageFrame + 1) {
++            surfaceDamageRegion = Region::INVALID_REGION;
++        }
++        mSlateDamageFrame = frame;
+     }
+ }
+ 
+diff --git a/services/surfaceflinger/Layer.h b/services/surfaceflinger/Layer.h
+index c34d8a0..511bf34 100644
+--- a/services/surfaceflinger/Layer.h
++++ b/services/surfaceflinger/Layer.h
+@@ -80,6 +80,8 @@ public:
+     Region coveredRegion;
+     Region visibleNonTransparentRegion;
+     Region surfaceDamageRegion;
++    // Slate: the frame the damage above was last taken from
++    uint64_t mSlateDamageFrame = 0;
+ 
+     // Layer serial number.  This gives layers an explicit ordering, so we
+     // have a stable sort order when their layer stack and Z-order are

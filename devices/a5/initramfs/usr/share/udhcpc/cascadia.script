@@ -1,0 +1,19 @@
+#!/bin/sh
+# udhcpc's hook for Wi-Fi (usr/bin/wifi): Alpine's own script, then a
+# resolver that answers.  The network's DNS server can be one the iPad cannot
+# use -- on 2026-12-01 a router handed out a DNS server on another subnet,
+# which refused every query: nothing resolved, the Weather tile never got a
+# forecast.  So after the network's servers come its router and 1.1.1.1.
+# musl asks all of them at once and takes the first answer, so a dead one
+# costs nothing; it reads at most three, which is where this stops.
+/usr/share/udhcpc/default.script "$@"
+case "$1" in
+bound|renew)
+    f=/etc/resolv.conf
+    for ns in $router 1.1.1.1 8.8.8.8; do
+        [ "$(grep -c '^nameserver' "$f" 2>/dev/null)" -ge 3 ] && break
+        grep -q "^nameserver $ns\$" "$f" 2>/dev/null || echo "nameserver $ns" >> "$f"
+    done
+    ;;
+esac
+exit 0

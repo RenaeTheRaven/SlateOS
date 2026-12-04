@@ -1,0 +1,82 @@
+#!/bin/sh
+# slate-handover -- started by launchd when the jailbreak loads
+# /Library/LaunchDaemons (org.slateos.handover.plist): hand the iPad over to
+# Slate OS without a computer.  With Carbon that is: open Carbon, tap
+# Jailbreak, leave the iPad alone for a few minutes, and when the screen has
+# gone dark press Home once.
+#
+# Four things keep iOS reachable, because a bad boot must never cost iOS:
+#   - the file /var/mobile/Media/Slate/stay-in-ios: iOS stays.  It is made
+#     with `ios-standalone.sh stay` over ssh (or with any tool that writes
+#     the iPad's media folder); `ios-standalone.sh go` removes it.
+#   - a hand-over less than ten minutes after the last one does not happen:
+#     a boot that fell straight back into iOS is not tried again in a loop,
+#     and "restart twice" is the way to iOS for an owner without a computer.
+#   - it waits 25 s before it does anything, and then until iOS has
+#     settled (some minutes after a restart), so ssh can still stop it.
+#   - one hand-over for each start of iOS: after a loader that did not hand
+#     over, iOS is restarted before the next one.
+D=/usr/local/cascadia
+MEDIA=/var/mobile/Media/Slate
+STATE=/var/root/slate-handover
+LOG=/var/log/slate-handover.log
+log() { echo "$(date) $*" >> $LOG; }
+
+[ -x /usr/bin/linux ] && [ -s /kernelcache ] && [ -s /slate/system.sfs ] || { log "Slate OS is not installed: nothing to do"; exit 0; }
+[ -e $MEDIA/stay-in-ios ] && { log "stay-in-ios: staying"; exit 0; }
+mkdir -p $STATE
+now=$(date +%s)
+last=$(cat $STATE/last 2>/dev/null); last=${last:-0}
+if [ $((now - last)) -lt 600 ]; then
+    log "handed over $((now - last)) s ago and iOS is back: staying this time"
+    exit 0
+fi
+# One loader for each start of iOS.  2026-12-03: a second kloader in a session
+# where the first had been killed half-way (and Carbon run twice) guessed the
+# kernel's place 2 MB off and panicked iOS; in the next, fresh session the
+# same daemon handed over.  Restart iOS and jailbreak again instead.
+boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p')
+if [ -n "$boot" ] && [ "$(cat $STATE/boot 2>/dev/null)" = "$boot" ]; then
+    log "a loader already ran since iOS started: staying (restart iOS first)"
+    exit 0
+fi
+# Not while iOS is still starting.  2026-12-03: started by the jailbreak
+# itself, 2.3 minutes after iOS's start and half a minute after the
+# jailbreak, the loader put the iPad to sleep and the wake hung; the load
+# average was about 10 then (Carbon restarts the screen's processes, and
+# iOS's own start is not over).  The hand-overs that worked were all made
+# minutes later.  So: 25 s at least, then until the one-minute load has been
+# under CALM (tenths) twice running, and not at all if that takes more than
+# PATIENCE seconds.
+CALM=30
+PATIENCE=480
+load10() { sysctl -n vm.loadavg 2>/dev/null | sed -n 's/^{ \([0-9]*\)\.\([0-9]\)[0-9]* .*/\1\2/p'; }
+sleep 25
+waited=25; calm=0
+while :; do
+    [ -e $MEDIA/stay-in-ios ] && { log "stay-in-ios: staying"; exit 0; }
+    l=$(load10); l=${l:-0}
+    if [ "$l" -lt $CALM ]; then calm=$((calm + 1)); else calm=0; fi
+    [ $calm -ge 2 ] && break
+    if [ $waited -ge $PATIENCE ]; then
+        log "iOS has not settled in $waited s (load $l, in tenths): staying"
+        exit 0
+    fi
+    sleep 10; waited=$((waited + 10))
+done
+log "iOS settled after $waited s (load $l, in tenths)"
+echo "$now" > $STATE/last
+[ -n "$boot" ] && echo "$boot" > $STATE/boot
+log "handing over to Slate OS"
+sync
+# kloader as a child, never as this job's own process: iOS allows a daemon
+# 5 MB (com.apple.jetsamproperties, Daemon/Override/Global) and kills it on
+# the spot above that; kloader holds 5.5 MB.  A child is outside the limit
+# (2026-12-03: the first hand-over died that way, one second in, and iOS
+# simply stayed; a 12 MB stand-in was killed as the job and lived as its
+# child).  The plist's AbandonProcessGroup keeps launchd from killing the
+# child should this shell go first: a kloader killed while iOS goes to sleep
+# leaves the wake to jump into freed memory.
+( trap '' HUP PIPE; exec /usr/bin/linux ) < /dev/null >> $LOG 2>&1 &
+wait $!
+log "kloader came back (status $?): no hand-over"

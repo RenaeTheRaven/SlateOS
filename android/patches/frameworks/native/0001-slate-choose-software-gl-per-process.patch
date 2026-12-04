@@ -1,0 +1,66 @@
+diff --git a/opengl/libs/EGL/Loader.cpp b/opengl/libs/EGL/Loader.cpp
+index 371239d..7b7c774 100644
+--- a/opengl/libs/EGL/Loader.cpp
++++ b/opengl/libs/EGL/Loader.cpp
+@@ -23,6 +23,7 @@
+ 
+ #include <dirent.h>
+ #include <dlfcn.h>
++#include <unistd.h>
+ 
+ #include <android/dlext.h>
+ #include <cutils/properties.h>
+@@ -323,6 +324,53 @@ static void* load_system_driver(const char* kind) {
+     public:
+         static std::string find(const char* kind) {
+             std::string result;
++            // Slate OS: a device whose GL is software, of which the image
++            // has two.  libGLES_android (PixelFlinger, GLES 1.x: small and
++            // enough for SurfaceFlinger's composition) and SwiftShader
++            // (GLES 2/3, larger).  ro.slate.egl names the one for the
++            // system's own processes, ro.slate.app_egl the one for
++            // applications (uid 10000 and up) -- which draw their windows
++            // with Skia and only load a GL driver if they ask for GL
++            // themselves.  persist.slate.* override both, for experiments.
++            // Unset: the stock search below.
++            // "mesa" is the GPU (the PowerVR SGX543MP2, through Mesa's sgx
++            // driver).  It needs the kernel's render node and the driver's
++            // data (the "pack", which is not part of the image: the outer
++            // Linux mounts it at /vendor/etc/sgx2d); without either the
++            // process gets SwiftShader, which always works.
++            {
++                const bool app = getuid() >= 10000;
++                char name[PROPERTY_VALUE_MAX] = "";
++                property_get(app ? "persist.slate.app_egl" : "persist.slate.egl", name, "");
++                if (!name[0]) {
++                    property_get(app ? "ro.slate.app_egl" : "ro.slate.egl", name, "");
++                }
++                if (!strcmp(name, "mesa") &&
++                        (access("/dev/dri/renderD128", R_OK | W_OK) ||
++                         access("/vendor/etc/sgx2d/pack.txt", R_OK) ||
++                         access("/vendor/lib/egl/libEGL_mesa.so", R_OK))) {
++                    ALOGW("Slate: no GPU driver, render node or pack: SwiftShader");
++                    strcpy(name, "swiftshader");
++                }
++                if (name[0]) {
++                    if (!strcmp(name, "android")) {
++                        // one library for EGL and both GLES versions
++                        if (!strcmp(kind, "GLES")) {
++                            result = "/system/lib/egl/libGLES_android.so";
++                            if (!access(result.c_str(), R_OK)) return result;
++                        }
++                    } else {
++                        result = std::string("/vendor/lib/egl/lib") + kind + "_" + name + ".so";
++                        if (!access(result.c_str(), R_OK)) return result;
++                        if (!strcmp(kind, "GLES")) {
++                            // split into libEGL_, libGLESv1_CM_, libGLESv2_
++                            result.clear();
++                            return result;
++                        }
++                    }
++                    result.clear();
++                }
++            }
+             int emulationStatus = checkGlesEmulationStatus();
+             switch (emulationStatus) {
+                 case 0:

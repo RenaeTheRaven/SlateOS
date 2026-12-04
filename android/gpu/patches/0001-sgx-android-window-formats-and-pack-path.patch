@@ -1,0 +1,45 @@
+diff --git a/src/gallium/drivers/sgx/sgx_frame.c b/src/gallium/drivers/sgx/sgx_frame.c
+index 7e0fb26..c1895b5 100644
+--- a/src/gallium/drivers/sgx/sgx_frame.c
++++ b/src/gallium/drivers/sgx/sgx_frame.c
+@@ -399,6 +399,8 @@ static struct {
+    { PIPE_FORMAT_B8G8R8A8_SRGB, "BGRA8S", 0x00110000, 4, 0x0c, 1, SGX_RT_UNORM8 },
+    { PIPE_FORMAT_B8G8R8X8_SRGB, "BGRX8S", 0x00110000, 4, 0x0c, 1, SGX_RT_UNORM8 },
+    { PIPE_FORMAT_R8G8B8A8_UNORM, "RGBA8", 0x00010000, 4, 0x0c, 0, SGX_RT_UNORM8 },
++   /* Slate (Android): RGBX_8888 windows; as BGRX8 is to BGRA8 */
++   { PIPE_FORMAT_R8G8B8X8_UNORM, "RGBX8", 0x00010000, 4, 0x0c, 0, SGX_RT_UNORM8 },
+    { PIPE_FORMAT_R8G8B8A8_SRGB, "RGBA8S", 0x00010000, 4, 0x0c, 0, SGX_RT_UNORM8 },
+    /* U8, R; L8's 1RRR */
+    { PIPE_FORMAT_R8_UNORM, "R8", 0x80810000, 1, 0x00, 5, SGX_RT_UNORM8 },
+diff --git a/src/gallium/drivers/sgx/sgx_screen.c b/src/gallium/drivers/sgx/sgx_screen.c
+index 70ec040..7dd4c7c 100644
+--- a/src/gallium/drivers/sgx/sgx_screen.c
++++ b/src/gallium/drivers/sgx/sgx_screen.c
+@@ -153,6 +153,15 @@ sgx_is_format_supported(struct pipe_screen *pscreen, enum pipe_format format,
+                 PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) {
+       /* (M43: R and RG of bytes too -- sgx_frame.c's rt_format; not for
+        * the screen) */
++#if DETECT_OS_ANDROID
++      /* Slate (Android): a window's buffers are R G B A in memory
++       * (HAL_PIXEL_FORMAT_RGBA_8888, RGBX_8888), and a window surface is a
++       * render target of the driver's own that EGL copies out at
++       * eglSwapBuffers -- nothing is scanned out or shared */
++      if (format == PIPE_FORMAT_R8G8B8A8_UNORM || format == PIPE_FORMAT_R8G8B8X8_UNORM)
++         ;
++      else
++#endif
+       if (format != PIPE_FORMAT_B8G8R8A8_UNORM && format != PIPE_FORMAT_B8G8R8X8_UNORM &&
+           ((usage & (PIPE_BIND_DISPLAY_TARGET | PIPE_BIND_SCANOUT | PIPE_BIND_SHARED)) ||
+            (format != PIPE_FORMAT_R8_UNORM && format != PIPE_FORMAT_R8G8_UNORM &&
+@@ -448,7 +457,11 @@ sgx_screen_create(int fd, const struct pipe_screen_config *config, struct render
+ 
+    simple_mtx_init(&screen->frame_lock, mtx_plain);
+    pack = getenv("SGX_PACK");
++#if DETECT_OS_ANDROID
++   screen->frame = sgx_frame_create(&screen->dev, pack ? pack : "/vendor/etc/sgx2d");
++#else
+    screen->frame = sgx_frame_create(&screen->dev, pack ? pack : "/usr/local/lib/sgx2d");
++#endif
+ 
+    mesa_logi("sgx: SGX543MP%u rev %u.%u.%u, %s", screen->dev.num_cores,
+              (screen->dev.core_rev >> 16) & 0xff, (screen->dev.core_rev >> 8) & 0xff,

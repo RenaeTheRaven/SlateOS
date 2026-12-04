@@ -1,0 +1,57 @@
+# What has been changed on the iPad's iOS
+
+Every change made to the owner's iPad 2 (iOS 9.3.5, 13G36) for the
+standalone installation, in the order it was made, with the way back.
+Everything here was done **by iOS itself over ssh** (ordinary files written
+by iOS's own filesystem); nothing in this list is a raw write to the flash,
+a partition change, or a change to the boot chain or NVRAM.  The tool is
+`android/scripts/ios-standalone.sh`; it appends each step to
+`/mnt/development/SlateAndroid/ios-standalone.log` on the computer and, once
+`/slate` exists, to `/slate/CHANGES.txt` on the iPad.
+
+The owner's approvals (2026-12-03): the removable boot files, after the
+loader was verified; the removal of unneeded keyboard dictionaries, backed
+up first, with recovery verified and iOS's essential functions kept.  Not
+approved: erasing iOS, raw NAND writes, the untethered jailbreak (to be
+investigated only).
+
+## Before anything was changed
+
+| | |
+|---|---|
+| System (`/`) | 2041 MiB, 104 MiB free |
+| Data (`/private/var`) | 13.2 GiB, 700 MiB used |
+| jailbreak | Carbon, semi-untethered (`/.installed_carbon`); OpenSSH and Cydia are the only launch daemons in `/Library/LaunchDaemons` |
+| language, keyboards | en-AU; no additional keyboards configured |
+| a full image of System, read off the flash by Linux and verified against iOS's own hashes | `ipad-runs/20261203-nand/ios-system.hfsx` (not in the repository) |
+
+## Log
+
+| # | when (UTC) | what | on the iPad | way back |
+|---|---|---|---|---|
+| 1 | 2026-12-03 10:23 | probe | nothing changed (reads only) | - |
+| 2 | 2026-12-03 10:26 | backup of `/System/Library/LinguisticData` to the computer: 341 files, 430 MiB, file count equal to iOS's | nothing changed | - |
+| 3 | 2026-12-03 10:26 | loader test | two files in `/var/tmp` (Data, not System): `slate-kloader`, `slate-iBEC.stay`, and a log; kloader run once | delete them; iOS clears `/var/tmp` itself |
+| 4 | 2026-12-03 10:39 | loader test result | the iPad came up in Recovery under the patched iBEC (CPID 8940, BDID 4) and was sent back to iOS with `reboot` | - |
+| 5 | 2026-12-03 10:46 | rehearsal: `RequiredAssets_cy.bundle` removed, restored from the backup, compared | contents equal to the backup (the files are now stored uncompressed, as every restored file will be) | - |
+| 6 | 2026-12-03 10:47 | **48 dictionary bundles removed** from `/System/Library/LinguisticData` (every `RequiredAssets_<language>.bundle` except `en`, `zh`, `zh-Hans`, `zh-Hant`, `ko`, `tr`; the list is in `/slate/REMOVED-FROM-IOS.txt`) | System free: 104 -> 276 MiB | `ios-standalone.sh dict-restore` (238 MiB uncompressed; fits at once when `/slate` and the boot files are removed first, or language by language at any time) |
+| 7 | 2026-12-03 10:49 | **Android's store** in `/slate`: `system.sfs` (200,978,432 bytes), `ramdisk.img`, `gpu/sgx2d/` (11 files), `MANIFEST.sha256`, `CHANGES.txt`, `REMOVED-FROM-IOS.txt`; each file read back from the iPad and compared (SHA-256) | System free: 74 MiB | `ios-standalone.sh store-remove` |
+| 8 | 2026-12-03 10:51 | **boot files**: `/kernelcache` (37,900,700 bytes), `/ramdisk`, `/devicetree`, `/usr/local/cascadia/kloader`, `/usr/local/cascadia/iBEC.upgrade`, `/usr/bin/linux`; size and SHA-1 checked on the iPad before they were renamed into place | System free: about 37 MiB | `ios-standalone.sh boot-remove` |
+| 9 | 2026-12-03 10:53 | `linux` run on iOS over ssh (kloader) | nothing written by it: the iBEC it starts has its environment and boot-record writes patched out | - |
+| 10 | 2026-12-03 11:34 | boot files replaced by the build with the Wi-Fi driver fix (`boot-remove`, `boot-install`); `/slate/data-seed.sfs` added (28,647,424 bytes, read back and compared) | System free: about 10 MiB | `boot-remove`, `store-remove` |
+| 11 | 2026-12-03 11:52 | `/slate/ramdisk.img` replaced by the one whose SELinux policy labels overlayfs (1,099,890 bytes, read back and compared) | - | `ramdisk-install` with the older file, or `store-remove` |
+| 12 | 2026-12-03 12:54 | Hand-over daemon installed: `/usr/local/cascadia/slate-handover` (1,612 bytes) and `/Library/LaunchDaemons/org.slateos.handover.plist` (488 bytes), both read back and compared. It writes `/var/log/slate-handover.log` and `/var/root/slate-handover/last`; the switch is `/var/mobile/Media/Slate/stay-in-ios` | - | `ios-standalone.sh handover-remove` (the two files; the log, the state folder and the switch are plain files on Data and can simply be deleted) |
+| 13 | 2026-12-03 12:57-13:38 | Hand-over daemon replaced three times as it was debugged on the iPad (kloader as a child; one loader per start of iOS; wait until iOS has settled); now 4,171 bytes, sha256 `b3f19b79...`; the plist gained `AbandonProcessGroup` (535 bytes). A test folder `/var/root/slate-memtest` existed for two minutes and was removed. iOS wrote its own reports of the two failed attempts (one memory kill, one kernel panic in kloader, one reset record) in its crash-report folder | - | as row 12 |
+
+The six dictionaries that are left stay: the owner said so on 2026-12-03
+("Preserve the remaining dictionaries").  English typing is not affected by
+the removal; keyboards of the 48 removed languages, if added later, come
+without autocorrection until their bundle is restored.
+
+Not on the iPad: the hand-over daemon (`android/ios`), the untether.
+
+iOS after the removal: booted three times since (after the loader test and
+after two resets), Carbon ran, ssh and Cydia's daemons loaded.  Typing in
+English is the owner's to confirm.  System is nearly full now (about 10 MiB
+free): a Cydia package that installs to `/` may not fit until `/slate` or
+the seed is removed.

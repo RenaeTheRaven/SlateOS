@@ -1,0 +1,99 @@
+#!/bin/sh
+# slate-pkg -- install and remove Slate Store apps (the Store runs this).
+#
+#   slate-pkg fetch-index REPO OUT    the repository's index, only if signed
+#   slate-pkg install ID URL SHA256   download, check, unpack, register
+#   slate-pkg remove ID
+#
+# The chain of trust: REPO/index.txt.sig is an Ed25519 signature of
+# REPO/index.txt by one of the keys in /usr/share/slate/store/keys
+# (checked by slate-verify); the index gives each package's SHA-256; a
+# package that does not match is not unpacked.  An unsigned or badly signed
+# index is refused -- unless /etc/slate/store.conf says allow_unsigned=yes
+# (a development repository on the cable, say).
+#
+# A package is a .tar.gz with app.manifest at its top (the keys of a
+# Cascadia/Slate app manifest; exec= relative to the package) and its files.
+# cover= (a game's art) is made absolute too.
+# It goes to /usr/local/slate/apps/ID and its manifest to
+# /etc/cascadia-ui/apps/ID.app -- both in RAM on the iPad: nothing touches the
+# flash, and a reboot forgets it.  The SHA-256 comes from the repository's
+# index; a package that does not match is not unpacked.
+set -eu
+APPS=/usr/local/slate/apps
+MAN=/etc/cascadia-ui/apps
+TMP=/tmp/slate-store
+
+die() { echo "error: $*" >&2; exit 1; }
+valid_id() { case "$1" in ''|*[!a-z0-9-]*) return 1 ;; esac; }
+
+KEYS=/usr/share/slate/store/keys
+CONF=/etc/slate/store.conf
+
+case "${1:-}" in
+fetch-index)
+    [ $# -eq 3 ] || die "usage: slate-pkg fetch-index REPO OUT"
+    repo=$2 out=$3
+    mkdir -p "$TMP"
+    rm -f "$TMP/index.new" "$TMP/index.sig"
+    wget -q -T 20 -O "$TMP/index.new" "$repo/index.txt" || die "could not download $repo/index.txt"
+    if wget -q -T 20 -O "$TMP/index.sig" "$repo/index.txt.sig" 2>/dev/null; then
+        who=$(/usr/local/bin/slate-verify "$KEYS" "$TMP/index.new" "$TMP/index.sig") \
+            || { rm -f "$TMP/index.new"; die "the index's signature does not verify: not using this repository"; }
+        echo "signed by $who"
+    elif grep -q '^allow_unsigned=yes' "$CONF" 2>/dev/null; then
+        echo "unsigned (allowed by $CONF)"
+    else
+        rm -f "$TMP/index.new"
+        die "the repository's index is not signed (no index.txt.sig)"
+    fi
+    mv "$TMP/index.new" "$out"
+    ;;
+install)
+    [ $# -eq 4 ] || die "usage: slate-pkg install ID URL SHA256"
+    id=$2 url=$3 sum=$4
+    valid_id "$id" || die "bad id '$id'"
+    case "$sum" in *[!0-9a-f]*|'') die "bad sha256" ;; esac
+    [ ${#sum} -eq 64 ] || die "bad sha256"
+    mkdir -p "$TMP" "$APPS" "$MAN"
+    pkg="$TMP/$id.tgz"
+    rm -f "$pkg"
+    wget -q -T 60 -O "$pkg" "$url" || die "could not download $url"
+    echo "$sum  $pkg" | sha256sum -c -s - || { rm -f "$pkg"; die "the download does not match its SHA-256"; }
+    new="$APPS/$id.new"
+    rm -rf "$new"; mkdir -p "$new"
+    tar -xzf "$pkg" -C "$new" || die "not a .tar.gz"
+    rm -f "$pkg"
+    [ -f "$new/app.manifest" ] || { rm -rf "$new"; die "no app.manifest in the package"; }
+    exec_rel=$(sed -n 's/^exec=//p' "$new/app.manifest" | head -n 1)
+    type=$(sed -n 's/^type=//p' "$new/app.manifest" | head -n 1)
+    # a web app carries no program: its app.conf, which Slate OS's own
+    # slate-web-session runs (docs/WEB.md)
+    if [ "$type" = web ]; then
+        [ -f "$new/app.conf" ] || { rm -rf "$new"; die "a web app needs app.conf"; }
+        exec_rel=
+    else
+        [ -n "$exec_rel" ] || { rm -rf "$new"; die "no exec= in app.manifest"; }
+    fi
+    cover_rel=$(sed -n 's/^cover=//p' "$new/app.manifest" | head -n 1)
+    case "$cover_rel" in /*|*..*) cover_rel= ;; esac      # inside the package, or none
+    chmod -R go-w "$new"                                  # whatever the tarball said
+    rm -rf "$APPS/$id"; mv "$new" "$APPS/$id"
+    {
+        grep -v -e '^exec=' -e '^cover=' "$APPS/$id/app.manifest"
+        if [ "$type" = web ]; then echo "web=$APPS/$id/app.conf"; else echo "exec=cd $APPS/$id && exec ./$exec_rel"; fi
+        [ -n "$cover_rel" ] && [ -f "$APPS/$id/$cover_rel" ] && echo "cover=$APPS/$id/$cover_rel"
+    } > "$MAN/$id.app.tmp"
+    mv "$MAN/$id.app.tmp" "$MAN/$id.app"
+    echo "installed $id"
+    ;;
+remove)
+    [ $# -eq 2 ] || die "usage: slate-pkg remove ID"
+    valid_id "$2" || die "bad id '$2'"
+    rm -rf "${APPS:?}/$2" "$MAN/$2.app"
+    echo "removed $2"
+    ;;
+*)
+    sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2 ;;
+esac

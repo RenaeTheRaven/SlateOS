@@ -1,0 +1,18 @@
+diff --git a/services/surfaceflinger/SurfaceFlinger_hwc1.cpp b/services/surfaceflinger/SurfaceFlinger_hwc1.cpp
+index b28fe68..b36856b 100644
+--- a/services/surfaceflinger/SurfaceFlinger_hwc1.cpp
++++ b/services/surfaceflinger/SurfaceFlinger_hwc1.cpp
+@@ -178,6 +178,13 @@ SurfaceFlinger::SurfaceFlinger()
+     maxFrameBufferAcquiredBuffers = getInt64< ISurfaceFlingerConfigs,
+             &ISurfaceFlingerConfigs::maxFrameBufferAcquiredBuffers>(2);
+ 
++    // Slate: as SurfaceFlinger.cpp (HWC2) does.  8.1 moved the start of
++    // DispSync's thread out of its constructor into init() and this file
++    // was not given the call: without it nothing ever delivers a vsync,
++    // and every frame waits for EventThread's one-second "Timed out
++    // waiting for hw vsync; faking it".
++    mPrimaryDispSync.init(hasSyncFramework, dispSyncPresentTimeOffset);
++
+     char value[PROPERTY_VALUE_MAX];
+ 
+     property_get("ro.bq.gpu_to_cpu_unsupported", value, "0");

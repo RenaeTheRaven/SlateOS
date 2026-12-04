@@ -1,0 +1,142 @@
+#!/bin/sh
+# slate-cloud -- applications kept on the server, that the tablet can lose
+#
+#   slate-cloud attach    mount the server's share (soft) inside Android and
+#                         hand its image to Android's storage daemon as a disk
+#   slate-cloud adopt     the first time only: format that disk as an Android
+#                         "private volume" (ERASES THE IMAGE)
+#   slate-cloud watch     forever: unmount the volume when the server stops
+#                         answering, mount it again when it answers
+#   slate-cloud detach    unmount the volume, let go of the image and the share
+#   slate-cloud status
+#
+# Runs in the outer Linux, beside slate-android.  See STORAGE_ARCHITECTURE.md.
+#
+# What this rests on, all of it Android's own:
+#  - a private (adoptable) volume is "applications on a disk that may not be
+#    there": when it is unmounted its applications are killed and hidden,
+#    when it is mounted they are back.  It is always encrypted, with the key
+#    in /data on the tablet: the server holds ciphertext.
+#  - vold's "virtual disk" (persist.sys.virtual_disk, /data/misc/vold/
+#    virtual_disk) is a loop device over a file.  Here the file is a symlink
+#    to an image on NFS.
+#  - the share is mounted `soft`: a dead server becomes I/O errors after
+#    about 9 s, not processes hung for good.  Until this script notices and
+#    unmounts, an application running from the volume hangs; nothing else
+#    does.
+#
+# Moving an application: Settings > Apps > (application) > Storage > Change,
+# or `pm move-package PACKAGE UUID` (UUID from `slate-cloud status`).
+
+CONF=/etc/slate-android/cloud.conf
+# defaults: the store's own server and export (android/scripts/store.sh),
+# the image beside the system's
+CLOUD_HOST=10.55.0.1
+CLOUD_PORT=12049
+CLOUD_EXPORT=/store
+CLOUD_IMAGE=cloud.img
+CLOUD_PERIOD=3          # seconds between looks at the server
+CLOUD_STRIKES=2         # looks in a row that must agree before acting
+[ -r $CONF ] && . $CONF
+
+MNT=/data/misc/vold/cloud               # inside Android
+LINK=/data/misc/vold/virtual_disk       # where vold looks for its virtual disk
+SA=/usr/local/bin/slate-android
+
+say() { echo "slate-cloud: $*"; echo "slate-cloud: $*" > /dev/kmsg 2>/dev/null; }
+die() { say "$*"; exit 1; }
+# one command line inside Android; never longer than $1 seconds
+and() { t=$1; shift; timeout "$t" $SA shell "$*" 2>/dev/null; }
+
+booted()  { [ "$(and 10 getprop sys.boot_completed | tr -d '\r')" = 1 ]; }
+alive()   { nc -w 2 "$CLOUD_HOST" "$CLOUD_PORT" </dev/null >/dev/null 2>&1; }
+shared()  { and 10 "grep -q ' $MNT nfs ' /proc/mounts"; }
+volume()  { and 30 "sm list-volumes all" | tr -d '\r' | awk '$1 ~ /^private:/ { print $1, $2, $3; exit }'; }
+
+attach() {
+    booted || die "Android has not finished booting"
+    alive || die "no answer from $CLOUD_HOST:$CLOUD_PORT"
+    if ! shared; then
+        # whatever an earlier run left: vold must not find the link before
+        # the share is under it (it would make an empty disk of its own)
+        and 30 "sm set-virtual-disk false; rm -f $LINK; mkdir -p $MNT"
+        and 40 "mount -t nfs -o addr=$CLOUD_HOST,mountaddr=$CLOUD_HOST,vers=3,proto=tcp,mountproto=tcp,port=$CLOUD_PORT,mountport=$CLOUD_PORT,nolock,soft,timeo=30,retrans=2,nosharecache,rsize=65536,wsize=65536,noatime $CLOUD_HOST:$CLOUD_EXPORT $MNT" \
+            || die "the share $CLOUD_HOST:$CLOUD_EXPORT did not mount"
+    fi
+    and 20 "[ -s $MNT/$CLOUD_IMAGE ]" \
+        || die "no $CLOUD_IMAGE on the share (on the server: truncate -s 8G <store>/$CLOUD_IMAGE)"
+    and 30 "ln -sf $MNT/$CLOUD_IMAGE $LINK; sm set-virtual-disk true"
+    n=0
+    while [ $n -lt 15 ]; do
+        v=$(volume); [ -n "$v" ] && break
+        n=$((n+1)); sleep 2
+    done
+    if [ -n "$v" ]; then say "attached: $v"
+    else say "attached, not adopted yet: slate-cloud adopt (erases $CLOUD_IMAGE)"; fi
+}
+
+adopt() {
+    shared || die "not attached"
+    [ -z "$(volume)" ] || die "already adopted: $(volume)"
+    d=$(and 30 "sm list-disks adoptable" | tr -d '\r' | head -n 1)
+    [ -n "$d" ] || die "Android sees no adoptable disk"
+    say "formatting $d as a private volume"
+    and 600 "sm partition $d private" || die "sm partition failed"
+    sleep 5
+    say "adopted: $(volume)"
+}
+
+detach() {
+    v=$(volume)
+    [ -n "$v" ] && and 240 "sm unmount ${v%% *}"
+    and 30 "sm set-virtual-disk false; rm -f $LINK"
+    shared && and 30 "umount -l $MNT"
+    say "detached"
+}
+
+watch() {
+    say "watching $CLOUD_HOST:$CLOUD_PORT every $CLOUD_PERIOD s"
+    bad=0; good=0; mine=0
+    while :; do
+        if alive; then good=$((good+1)); bad=0; else bad=$((bad+1)); good=0; fi
+        # act when the strikes are reached, and look again every tenth time
+        # after that in case the act did not take; asking Android costs a
+        # second of CPU, so not on every round
+        act=
+        [ $bad -ge "$CLOUD_STRIKES" ] && [ $(( (bad - CLOUD_STRIKES) % 10 )) -eq 0 ] && act=down
+        [ $good -ge "$CLOUD_STRIKES" ] && [ $mine = 1 ] && [ $(( (good - CLOUD_STRIKES) % 10 )) -eq 0 ] && act=up
+        if [ -n "$act" ]; then
+            v=$(volume); id=${v%% *}; st=$(echo "$v" | awk '{ print $2 }')
+            if [ $act = down ] && [ "$st" = mounted ]; then
+                say "server gone: unmounting $id"
+                and 240 "sm unmount $id"; mine=1; say "now: $(volume)"
+            elif [ $act = up ] && [ "$st" = unmounted ]; then
+                # only what this loop unmounted: a volume the user ejected
+                # in Settings stays ejected
+                say "server back: mounting $id"
+                and 240 "sm mount $id"; say "now: $(volume)"
+                [ "$(volume | awk '{ print $2 }')" = mounted ] && mine=0
+            elif [ $act = up ]; then mine=0
+            fi
+        fi
+        sleep "$CLOUD_PERIOD"
+    done
+}
+
+status() {
+    if alive; then echo "server $CLOUD_HOST:$CLOUD_PORT: answering"
+    else echo "server $CLOUD_HOST:$CLOUD_PORT: no answer"; fi
+    booted || { echo "Android: not running"; return; }
+    if shared; then echo "share: mounted at $MNT"; else echo "share: not mounted"; fi
+    v=$(volume); echo "volume: ${v:-none}"
+    [ -n "$v" ] && echo "applications on it: $(and 30 "pm list packages -f" | grep -c /mnt/expand/)"
+}
+
+case "${1:-}" in
+    attach) attach ;;
+    adopt)  adopt ;;
+    watch)  watch ;;
+    detach) detach ;;
+    status) status ;;
+    *) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

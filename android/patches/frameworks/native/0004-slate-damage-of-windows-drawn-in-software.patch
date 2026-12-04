@@ -1,0 +1,56 @@
+diff --git a/libs/gui/Surface.cpp b/libs/gui/Surface.cpp
+index 5b1c599..d19c365 100644
+--- a/libs/gui/Surface.cpp
++++ b/libs/gui/Surface.cpp
+@@ -664,7 +664,16 @@ int Surface::queueBuffer(android_native_buffer_t* buffer, int fenceFd) {
+             mDataSpace, crop, mScalingMode, mTransform ^ mStickyTransform,
+             fence, mStickyTransform, mEnableFrameTimestamps);
+ 
+-    if (mConnectedToCpu || mDirtyRegion.bounds() == Rect::INVALID_RECT) {
++    if (mConnectedToCpu && mSlatePostingLocked && !mSlateLockDamage.isEmpty()) {
++        // Slate: a window drawn in software.  lock() made this buffer the
++        // previous one plus the region it handed out to be redrawn (it
++        // copies the rest back), so that region is the damage -- already
++        // in the buffer's own coordinates, top-left origin.  Upstream says
++        // "everything" for every CPU producer; the CPU composer
++        // (hwcomposer.k93) then recomposes the whole window for a blinking
++        // cursor.
++        input.setSurfaceDamage(mSlateLockDamage);
++    } else if (mConnectedToCpu || mDirtyRegion.bounds() == Rect::INVALID_RECT) {
+         input.setSurfaceDamage(Region::INVALID_REGION);
+     } else {
+         // Here we do two things:
+@@ -1670,6 +1679,7 @@ status_t Surface::lock(
+         }
+ 
+         mDirtyRegion.orSelf(newDirtyRegion);
++        mSlateLockDamage = newDirtyRegion;
+         if (inOutDirtyBounds) {
+             *inOutDirtyBounds = newDirtyRegion.getBounds();
+         }
+@@ -1707,7 +1717,9 @@ status_t Surface::unlockAndPost()
+     status_t err = mLockedBuffer->unlockAsync(&fd);
+     ALOGE_IF(err, "failed unlocking buffer (%p)", mLockedBuffer->handle);
+ 
++    mSlatePostingLocked = true;
+     err = queueBuffer(mLockedBuffer.get(), fd);
++    mSlatePostingLocked = false;
+     ALOGE_IF(err, "queueBuffer (handle=%p) failed (%s)",
+             mLockedBuffer->handle, strerror(-err));
+ 
+diff --git a/libs/gui/include/gui/Surface.h b/libs/gui/include/gui/Surface.h
+index 55dd6bf..f9fcc57 100644
+--- a/libs/gui/include/gui/Surface.h
++++ b/libs/gui/include/gui/Surface.h
+@@ -405,6 +405,11 @@ protected:
+     // (the change since the previous frame) passed in by the producer.
+     Region mDirtyRegion;
+ 
++    // Slate: what the last lock() said it would redraw; the damage of the
++    // buffer unlockAndPost() queues (see Surface::queueBuffer)
++    Region mSlateLockDamage;
++    bool mSlatePostingLocked = false;
++
+     // mBufferAge tracks the age of the contents of the most recently dequeued
+     // buffer as the number of frames that have elapsed since it was last queued
+     uint64_t mBufferAge;

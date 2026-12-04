@@ -1,0 +1,97 @@
+diff --git a/src/Reactor/SubzeroReactor.cpp b/src/Reactor/SubzeroReactor.cpp
+index a770981..fde571d 100644
+--- a/src/Reactor/SubzeroReactor.cpp
++++ b/src/Reactor/SubzeroReactor.cpp
+@@ -37,6 +37,13 @@
+ #include <Windows.h>
+ #else
+ #include <sys/mman.h>
++#if defined(__arm__)
++#include <sys/auxv.h>
++#include <asm/hwcap.h>
++#if defined(__ANDROID__)
++#include <sys/system_properties.h>
++#endif
++#endif
+ #if !defined(MAP_ANONYMOUS)
+ #define MAP_ANONYMOUS MAP_ANON
+ #endif
+@@ -525,7 +532,17 @@ namespace sw
+ 
+ 		#if defined(__arm__)
+ 			Flags.setTargetArch(Ice::Target_ARM32);
+-			Flags.setTargetInstructionSet(Ice::ARM32InstructionSet_HWDivArm);
++			// Slate OS: only cores that have sdiv/udiv get them.  A Cortex-A9
++			// does not, and took SIGILL in the first routine generated.
++			// debug.slate.swdiv=1 forces the software path on any core.
++			bool hwdiv = (getauxval(AT_HWCAP) & HWCAP_IDIVA) != 0;
++			#if defined(__ANDROID__)
++			{
++				char value[PROP_VALUE_MAX] = "";
++				if(__system_property_get("debug.slate.swdiv", value) > 0 && value[0] == '1') hwdiv = false;
++			}
++			#endif
++			Flags.setTargetInstructionSet(hwdiv ? Ice::ARM32InstructionSet_HWDivArm : Ice::ARM32InstructionSet_Neon);
+ 		#else   // x86
+ 			Flags.setTargetArch(sizeof(void*) == 8 ? Ice::Target_X8664 : Ice::Target_X8632);
+ 			Flags.setTargetInstructionSet(CPUID::SSE4_1 ? Ice::X86InstructionSet_SSE4_1 : Ice::X86InstructionSet_SSE2);
+diff --git a/third_party/subzero/src/IceTargetLoweringARM32.cpp b/third_party/subzero/src/IceTargetLoweringARM32.cpp
+index 3271271..98140de 100644
+--- a/third_party/subzero/src/IceTargetLoweringARM32.cpp
++++ b/third_party/subzero/src/IceTargetLoweringARM32.cpp
+@@ -35,6 +35,23 @@
+ #include <array>
+ #include <utility>
+ 
++// Slate OS: integer division for cores without the hardware divider
++// (Cortex-A9: no sdiv/udiv).  Subzero's own answer is a call to a runtime
++// helper by name (__divsi3 ...), and SwiftShader's loader for the code it
++// generates does not resolve names outside it.  So the call goes to one of
++// these, by address.  Division by zero never arrives here: preambleDivRem
++// traps before the call.
++#if defined(__arm__)
++namespace {
++int32_t slateSdiv(int32_t A, int32_t B) {
++  return B == -1 ? static_cast<int32_t>(0u - static_cast<uint32_t>(A)) : A / B;
++}
++uint32_t slateUdiv(uint32_t A, uint32_t B) { return A / B; }
++int32_t slateSrem(int32_t A, int32_t B) { return B == -1 ? 0 : A % B; }
++uint32_t slateUrem(uint32_t A, uint32_t B) { return A % B; }
++} // end of anonymous namespace
++#endif
++
+ namespace ARM32 {
+ std::unique_ptr<::Ice::TargetLowering> createTargetLowering(::Ice::Cfg *Func) {
+   return ::Ice::ARM32::TargetARM32::create(Func);
+@@ -567,6 +584,31 @@ void TargetARM32::genTargetHelperCallFor(Inst *Instr) {
+         }
+       }
+       Operand *TargetHelper = Ctx->getRuntimeHelperFunc(HelperID);
++#if defined(__arm__)
++      {
++        // A constant address, not a symbol: lowerCall puts it in a register
++        // and calls through it (blx, so a Thumb function is fine).
++        intptr_t Fn = 0;
++        switch (HelperID) {
++        default:
++          break;
++        case RuntimeHelper::H_sdiv_i32:
++          Fn = reinterpret_cast<intptr_t>(&slateSdiv);
++          break;
++        case RuntimeHelper::H_udiv_i32:
++          Fn = reinterpret_cast<intptr_t>(&slateUdiv);
++          break;
++        case RuntimeHelper::H_srem_i32:
++          Fn = reinterpret_cast<intptr_t>(&slateSrem);
++          break;
++        case RuntimeHelper::H_urem_i32:
++          Fn = reinterpret_cast<intptr_t>(&slateUrem);
++          break;
++        }
++        if (Fn != 0)
++          TargetHelper = Ctx->getConstantInt32(static_cast<int32_t>(Fn));
++      }
++#endif
+       ARM32HelpersPreamble[TargetHelper] = &TargetARM32::preambleDivRem;
+       constexpr SizeT MaxArgs = 2;
+       auto *Call = Context.insert<InstCall>(MaxArgs, Dest, TargetHelper,

@@ -1,0 +1,126 @@
+diff --git a/modules/gralloc/gralloc.cpp b/modules/gralloc/gralloc.cpp
+index 07bbfba..27d842a 100644
+--- a/modules/gralloc/gralloc.cpp
++++ b/modules/gralloc/gralloc.cpp
+@@ -59,6 +59,11 @@ extern int gralloc_lock(gralloc_module_t const* module,
+         int l, int t, int w, int h,
+         void** vaddr);
+ 
++extern int gralloc_lock_ycbcr(gralloc_module_t const* module,
++        buffer_handle_t handle, int usage,
++        int l, int t, int w, int h,
++        struct android_ycbcr *ycbcr);
++
+ extern int gralloc_unlock(gralloc_module_t const* module, 
+         buffer_handle_t handle);
+ 
+@@ -89,6 +94,7 @@ struct private_module_t HAL_MODULE_INFO_SYM = {
+         .unregisterBuffer = gralloc_unregister_buffer,
+         .lock = gralloc_lock,
+         .unlock = gralloc_unlock,
++        .lock_ycbcr = gralloc_lock_ycbcr,
+     },
+     .framebuffer = 0,
+     .flags = 0,
+@@ -207,6 +213,26 @@ static int gralloc_alloc(alloc_device_t* dev,
+     if (!pHandle || !pStride)
+         return -EINVAL;
+ 
++    // Slate: YV12, which is what software video decoders render into
++    // (stagefright's SoftwareRenderer); a "flexible" 4:2:0 buffer gets the
++    // same layout.  Y at ALIGN(width, 16), then V, then U, each at
++    // ALIGN(stride / 2, 16) -- the layout graphics.h defines.
++    if (format == HAL_PIXEL_FORMAT_YV12 || format == HAL_PIXEL_FORMAT_YCbCr_420_888) {
++        if (usage & GRALLOC_USAGE_HW_FB) return -EINVAL;
++        const size_t ystride = align(width, 16);
++        const size_t cstride = align(ystride / 2, 16);
++        const size_t bytes = ystride * height + 2 * cstride * ((height + 1) / 2) + 16;
++        int err = gralloc_alloc_buffer(dev, bytes, usage, pHandle);
++        if (err < 0) return err;
++        private_handle_t* hnd = (private_handle_t*)(*pHandle);
++        hnd->format = HAL_PIXEL_FORMAT_YV12;
++        hnd->width = width;
++        hnd->height = height;
++        hnd->stride = ystride;
++        *pStride = ystride;
++        return 0;
++    }
++
+     int bytesPerPixel = 0;
+     switch (format) {
+         case HAL_PIXEL_FORMAT_RGBA_FP16:
+@@ -245,6 +271,13 @@ static int gralloc_alloc(alloc_device_t* dev,
+         return err;
+     }
+ 
++    {
++        private_handle_t* hnd = (private_handle_t*)(*pHandle);
++        hnd->format = format;
++        hnd->width = width;
++        hnd->height = height;
++        hnd->stride = stride;
++    }
+     *pStride = stride;
+     return 0;
+ }
+diff --git a/modules/gralloc/gralloc_priv.h b/modules/gralloc/gralloc_priv.h
+index 2cd1007..041f6ab 100644
+--- a/modules/gralloc/gralloc_priv.h
++++ b/modules/gralloc/gralloc_priv.h
+@@ -73,6 +73,12 @@ struct private_handle_t {
+     int     flags;
+     int     size;
+     int     offset;
++    // Slate: what is in the buffer (the composer and lock_ycbcr need it).
++    // format is the layout actually used: YCbCr_420_888 is laid out as YV12.
++    int     format;
++    int     width;
++    int     height;
++    int     stride;     // in pixels; of the Y plane for YV12
+ 
+     // FIXME: the attributes below should be out-of-line
+     uint64_t base __attribute__((aligned(8)));
+@@ -87,6 +93,7 @@ struct private_handle_t {
+ 
+     private_handle_t(int fd, int size, int flags) :
+         fd(fd), magic(sMagic), flags(flags), size(size), offset(0),
++        format(0), width(0), height(0), stride(0),
+         base(0), pid(getpid())
+     {
+         version = sizeof(native_handle);
+diff --git a/modules/gralloc/mapper.cpp b/modules/gralloc/mapper.cpp
+index ee3e40e..ea292f7 100644
+--- a/modules/gralloc/mapper.cpp
++++ b/modules/gralloc/mapper.cpp
+@@ -175,6 +175,31 @@ int gralloc_lock(gralloc_module_t const* /*module*/,
+     return 0;
+ }
+ 
++// Slate: the planes of a YV12 buffer (see gralloc_alloc)
++int gralloc_lock_ycbcr(gralloc_module_t const* /*module*/,
++        buffer_handle_t handle, int /*usage*/,
++        int /*l*/, int /*t*/, int /*w*/, int /*h*/,
++        struct android_ycbcr *ycbcr)
++{
++    if (private_handle_t::validate(handle) < 0 || !ycbcr)
++        return -EINVAL;
++    private_handle_t* hnd = (private_handle_t*)handle;
++    if (hnd->format != HAL_PIXEL_FORMAT_YV12 || !hnd->base)
++        return -EINVAL;
++    const size_t ystride = hnd->stride;
++    const size_t cstride = (ystride / 2 + 15) & ~15;
++    const size_t crows = (hnd->height + 1) / 2;
++    uint8_t* base = (uint8_t*)(uintptr_t)hnd->base;
++    ycbcr->y = base;
++    ycbcr->cr = base + ystride * hnd->height;
++    ycbcr->cb = base + ystride * hnd->height + cstride * crows;
++    ycbcr->ystride = ystride;
++    ycbcr->cstride = cstride;
++    ycbcr->chroma_step = 1;
++    memset(ycbcr->reserved, 0, sizeof(ycbcr->reserved));
++    return 0;
++}
++
+ int gralloc_unlock(gralloc_module_t const* /*module*/,
+         buffer_handle_t handle)
+ {

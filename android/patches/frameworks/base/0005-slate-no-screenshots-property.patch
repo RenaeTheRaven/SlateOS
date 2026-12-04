@@ -1,0 +1,58 @@
+diff --git a/services/core/java/com/android/server/wm/ScreenRotationAnimation.java b/services/core/java/com/android/server/wm/ScreenRotationAnimation.java
+index 08a9caa8..dc88b9f6 100644
+--- a/services/core/java/com/android/server/wm/ScreenRotationAnimation.java
++++ b/services/core/java/com/android/server/wm/ScreenRotationAnimation.java
+@@ -281,8 +281,13 @@ class ScreenRotationAnimation {
+                 Surface sur = new Surface();
+                 sur.copyFrom(mSurfaceControl);
+                 // TODO(multidisplay): we should use the proper display
++                // Slate: with ro.slate.no_screenshots the surface stays empty
++                // (the screen is black while it turns) -- see
++                // TaskSnapshotController.shouldDisableSnapshots
++                if (!android.os.SystemProperties.getBoolean("ro.slate.no_screenshots", false)) {
+                 SurfaceControl.screenshot(SurfaceControl.getBuiltInDisplay(
+                         SurfaceControl.BUILT_IN_DISPLAY_ID_MAIN), sur);
++                }
+                 mSurfaceControl.setLayerStack(display.getLayerStack());
+                 mSurfaceControl.setLayer(SCREEN_FREEZE_LAYER_SCREENSHOT);
+                 mSurfaceControl.setAlpha(0);
+diff --git a/services/core/java/com/android/server/wm/TaskSnapshotController.java b/services/core/java/com/android/server/wm/TaskSnapshotController.java
+index a1868e6f..61bec2c4 100644
+--- a/services/core/java/com/android/server/wm/TaskSnapshotController.java
++++ b/services/core/java/com/android/server/wm/TaskSnapshotController.java
+@@ -225,7 +225,11 @@ class TaskSnapshotController {
+     }
+ 
+     private boolean shouldDisableSnapshots() {
+-        return !ENABLE_TASK_SNAPSHOTS || mIsRunningOnWear || mIsRunningOnTv || mIsRunningOnIoT;
++        // Slate: a snapshot is a screenshot, rendered by SurfaceFlinger with
++        // GL; in software that stops the screen for seconds at every
++        // application switch (ro.slate.no_screenshots)
++        return !ENABLE_TASK_SNAPSHOTS || mIsRunningOnWear || mIsRunningOnTv || mIsRunningOnIoT
++                || android.os.SystemProperties.getBoolean("ro.slate.no_screenshots", false);
+     }
+ 
+     private Rect minRect(Rect rect1, Rect rect2) {
+@@ -287,6 +291,22 @@ class TaskSnapshotController {
+         final int width = mainWindow.getFrameLw().width();
+         final int height = mainWindow.getFrameLw().height();
+ 
++        if (!ThreadedRenderer.isAvailable()) {
++            // Slate OS, software rendering: no render thread to draw a
++            // hardware bitmap with.  The same picture in an ordinary bitmap;
++            // createGraphicBufferHandle() copies it into a gralloc buffer.
++            if (width <= 0 || height <= 0) {
++                return null;
++            }
++            final Bitmap swBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
++            final android.graphics.Canvas sc = new android.graphics.Canvas(swBitmap);
++            sc.drawColor(color);
++            decorPainter.setInsets(mainWindow.mContentInsets, mainWindow.mStableInsets);
++            decorPainter.drawDecors(sc, null /* statusBarExcludeFrame */);
++            return new TaskSnapshot(swBitmap.createGraphicBufferHandle(),
++                    topChild.getConfiguration().orientation, mainWindow.mStableInsets,
++                    ActivityManager.isLowRamDeviceStatic() /* reduced */, 1.0f /* scale */);
++        }
+         final RenderNode node = RenderNode.create("TaskSnapshotController", null);
+         node.setLeftTopRightBottom(0, 0, width, height);
+         node.setClipToBounds(false);

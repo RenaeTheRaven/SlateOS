@@ -1,0 +1,51 @@
+# The iPad 2's flash, read from Linux
+
+Tools for the standalone-storage work.  **They only read.**  The flash
+commands go through the port's `devices/a5/tools/nand/ppn.c`, unchanged,
+whose list of opcodes has no program and no erase on it.  What was found
+with them: `STORAGE_ARCHITECTURE.md` section 9.
+
+| file | where it runs | what it does |
+|---|---|---|
+| `k93nand.c` | tablet | iOS's partitions as read-only block devices (`/dev/nbd4`..): mounts the translation layer's map in 6 s from its tables of contents, parses LwVM, serves NBD.  Every page is checked against its own record before it is handed on |
+| `k93scan.c` | tablet | the survey tool: the 16 metadata bytes of every page (13 minutes for the whole flash), single pages, pages by list |
+| `k93recover.c` | tablet | brings both packages back after a general error (below) |
+| `k93map.py` | computer | from a full scan: the map (the newest copy of each logical block wins), a summary, the request list for one partition |
+| `k93fastmap.py` | computer | checks the quick mount's rule against a full scan |
+| `k93image.py` | computer | checks a full image of the flash: size, status bytes, tables of contents, partitions, a second read |
+| `k93ftl.py` | computer | the translation layer's own structures in a full image: erased groups, the rules of user groups, context copies (STORAGE_ARCHITECTURE.md section 10) |
+| `k93lwvm.py` | computer | iOS's partition table from logical block 0 |
+| `k93meta.py` | computer | decodes a few scan records |
+| `build.sh` | computer | builds the three tablet tools, static, with the port's cross-compiler container |
+
+    sg docker -c "android/nand/build.sh /mnt/development/SlateAndroid/nand-tools"
+    ssh root@10.55.0.2 'cat > /tmp/k93nand && chmod 755 /tmp/k93nand' < .../k93nand
+
+    # on the tablet's Linux (not inside Android):
+    (setsid nohup /tmp/k93nand serve -n 4 System > /tmp/k93nand.log 2>&1 </dev/null &)
+    mount -t hfsplus -o ro /dev/nbd4 /mnt/ios
+    ...
+    umount /mnt/ios; kill -TERM <pid of the first k93nand>     # and wait for it
+
+`/dev/nbd0` and `/dev/nbd1` are Android's store; `k93nand` refuses a
+device that is connected.
+
+## Rules, each learned on this iPad
+
+- **Never kill a reader in the middle of its work** (`kill -9`, or a
+  `timeout` that kills it).  A page read is several commands; a package
+  left half way answers everything afterwards with a general error (status
+  0x51 / 0x55).  The tools catch TERM, INT and HUP and stop between pages.
+  A `timeout` around `ssh` kills only ssh: the tool goes on running on the
+  tablet -- look with `ps` before starting another.
+- **After a general error: `k93recover`**, both packages at once.  A reset
+  of one package puts the other back in low power, where page reads fail
+  with a general error again; so both are reset first and only then is
+  either's power state set.  A reboot through iOS clears it too.  The
+  flash's contents are not involved.
+- **Not the port's `nandctl dump` or `iosnand` on this flash**: they have
+  the iPad mini's geometry built in (16 KiB pages, 1064 blocks).
+  `nandctl readid`, `params`, `ppninfo`, `regs`, `getfeat` and
+  `page ... 8224` are fine.
+- **Dumps stay out of git**: they are the owner's iOS (Apple's files, and
+  the owner's).  `/mnt/development/SlateAndroid/ipad-runs/`.

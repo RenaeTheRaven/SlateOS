@@ -1,0 +1,70 @@
+#!/bin/sh
+# slate-secure -- what Slate OS's permissions rest on, made true each time
+# the UI starts (cascadia-ui-session runs it, as root).  docs/SECURITY.md.
+#
+#   1. the user "slate", that every installed app runs as (never root),
+#      in the groups that open the screen, the touchscreen and the sound
+#   2. those devices opened to those groups -- the touchscreen only, of the
+#      input devices: the buttons stay root's (p105-keys holds them anyway)
+#   3. root's password: the administrator's (slate-admin apply-shadow), or
+#      none that works ("*") while there is no administrator -- a fresh
+#      boot's root has an EMPTY one.  ssh is keys only (dropbear -s) and
+#      does not use it
+#   4. the system's directories not writable by apps
+#
+# Everything is in RAM: nothing here writes to the iPad's flash.
+set -u
+log() { echo "slate-secure: $*"; }
+
+# 1 ------------------------------------------------------------- the app user
+grep -q '^slate:' /etc/group || echo 'slate:x:1000:' >> /etc/group
+grep -q '^slate:' /etc/passwd || echo 'slate:x:1000:1000:Slate OS apps:/home/slate:/sbin/nologin' >> /etc/passwd
+grep -q '^slate:' /etc/shadow || echo 'slate:!::0:::::' >> /etc/shadow
+for g in video input audio; do
+    awk -F: -v OFS=: -v g="$g" '$1 == g && ("," $4 ",") !~ /,slate,/ { $4 = ($4 == "" ? "slate" : $4 ",slate") } 1' \
+        /etc/group > /etc/group.slate && cat /etc/group.slate > /etc/group
+    rm -f /etc/group.slate
+done
+# the user AURA's cloud client runs as (aura-cloud): it alone reads AURA's
+# keys (/etc/slate/aura/secrets, root:aura 0640) -- not root, not the apps
+# (980: free in Alpine's base; 999 is its "ping".  An aura from an earlier
+# try on 999 is put right.)
+sed -i '/^aura:x:999:/d' /etc/group /etc/passwd
+grep -q '^aura:' /etc/group || echo 'aura:x:980:' >> /etc/group
+grep -q '^aura:' /etc/passwd || echo 'aura:x:980:980:AURA cloud voice:/var/cache/aura:/sbin/nologin' >> /etc/passwd
+grep -q '^aura:' /etc/shadow || echo 'aura:!::0:::::' >> /etc/shadow
+awk -F: -v OFS=: '$1 == "audio" && ("," $4 ",") !~ /,aura,/ { $4 = ($4 == "" ? "aura" : $4 ",aura") } 1' \
+    /etc/group > /etc/group.slate && cat /etc/group.slate > /etc/group
+rm -f /etc/group.slate
+mkdir -p /var/cache/aura /etc/slate/aura
+chown aura:aura /var/cache/aura && chmod 700 /var/cache/aura
+chown root:aura /etc/slate/aura && chmod 750 /etc/slate/aura
+[ -f /etc/slate/aura/secrets ] && chown root:aura /etc/slate/aura/secrets && chmod 640 /etc/slate/aura/secrets
+mkdir -p /home/slate/data
+chown -R slate:slate /home/slate
+chmod 700 /home/slate /home/slate/data
+
+# 2 ---------------------------------------------------------------- devices
+[ -e /dev/fb0 ] && chgrp video /dev/fb0 && chmod 660 /dev/fb0
+for e in /sys/class/input/event*; do
+    [ -e "$e" ] || continue
+    if grep -qi touch "$e/device/name" 2>/dev/null; then
+        d=/dev/input/${e##*/}
+        chgrp input "$d" && chmod 660 "$d"
+    fi
+done
+for s in /dev/snd/*; do [ -c "$s" ] && chgrp audio "$s" && chmod 660 "$s"; done
+
+# 3 ---------------------------------------------------------- root's password
+if [ -x /usr/local/bin/slate-admin ]; then
+    /usr/local/bin/slate-admin apply-shadow || log "could not set root's password entry"
+fi
+chmod 640 /etc/shadow
+
+# 4 ---------------------------------------------------------- system's files
+for d in /etc/slate /etc/cascadia-ui /etc/cascadia-ui/apps /usr/local/slate /usr/local/slate/apps /usr/local/bin; do
+    [ -d "$d" ] && chown root:root "$d" && chmod go-w "$d"
+done
+[ -e /etc/slate/admin ] && chown root:root /etc/slate/admin && chmod 600 /etc/slate/admin
+mkdir -p /run/slate && chmod 700 /run/slate
+log "app user slate ($(id slate 2>/dev/null)), administrator $([ -s /etc/slate/admin ] && echo set || echo 'not set')"

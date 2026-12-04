@@ -1,0 +1,54 @@
+#!/bin/sh
+# slate-state -- the user's state, as one archive, for keeping it off the iPad
+#
+#   slate-state export [--with-wifi] [--no-apps] > state.tar.gz
+#   slate-state import < state.tar.gz
+#   slate-state list
+#
+# Slate OS runs from RAM and writes nothing to the iPad's flash (iOS's), so
+# what should outlive a reboot is kept elsewhere: ui/scripts/state.sh on the
+# computer pulls this archive over ssh, pushes it back after a boot, or bakes
+# it into the next boot image.  What it holds:
+#
+#   /etc/cascadia-ui    Start's layout, touch calibration, weather place, app manifests
+#   /etc/slate          the Store's repository setting, the policy, and the
+#                       administrator (salted hashes, never the password)
+#   /home/slate         what apps saved (Doom's games, ...)
+#   /usr/local/slate    apps installed from the Store (--no-apps: left out)
+#   /root/Notes /root/Pictures /root/Music
+#   /etc/wifi/networks  remembered Wi-Fi networks -- only with --with-wifi:
+#                       they hold the networks' keys
+set -eu
+PATHS="etc/cascadia-ui etc/slate usr/local/slate home/slate root/Notes root/Pictures root/Music"
+
+case "${1:-}" in
+export)
+    shift
+    wifi=0 apps=1
+    for a in "$@"; do
+        case "$a" in --with-wifi) wifi=1 ;; --no-apps) apps=0 ;; *) echo "unknown: $a" >&2; exit 2 ;; esac
+    done
+    cd /
+    list=""
+    for p in $PATHS; do
+        [ $apps = 0 ] && [ "$p" = usr/local/slate ] && continue
+        [ -e "$p" ] && list="$list $p"
+    done
+    [ $wifi = 1 ] && [ -d etc/wifi/networks ] && list="$list etc/wifi/networks"
+    # AURA's cloud keys never leave the iPad this way (ui/scripts/aura-keys.sh)
+    # shellcheck disable=SC2086
+    tar -czf - --exclude=etc/slate/aura/secrets $list
+    ;;
+import)
+    cd /
+    tar -xzf -
+    echo "imported: restart Slate OS (cascadia-ui-stop; cascadia-ui-session --background) to use it"
+    ;;
+list)
+    cd /
+    for p in $PATHS etc/wifi/networks; do [ -e "$p" ] && du -sh "$p"; done
+    ;;
+*)
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    exit 2 ;;
+esac

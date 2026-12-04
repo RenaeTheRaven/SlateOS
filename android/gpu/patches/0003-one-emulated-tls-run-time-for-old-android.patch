@@ -1,0 +1,77 @@
+diff --git a/meson.build b/meson.build
+index 6ed3ec8..e37916f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -578,6 +578,18 @@ foreach platform : _platforms
+   pre_args += '-DHAVE_@0@_PLATFORM'.format(platform.to_upper())
+ endforeach
+ 
++if with_platform_android and get_option('platform-sdk-version') < 29
++  # Slate.  Before API 29 thread-local storage is emulated: a variable is
++  # reached through __emutls_get_address(), and every library and executable
++  # links a copy of that, each with per-thread storage of its own.  The GL
++  # dispatch table is one variable used from libgallium, libEGL and libGLES*:
++  # they must all ask the same copy, and "the same" cannot be left to the
++  # dynamic linker's search order (an executable's own copy comes first, and
++  # then libGLES* read a table nobody set: every gl call a no-op).  So every
++  # reference in Mesa goes to __wrap___emutls_get_address, which libgallium
++  # alone defines (shared-glapi/core.c) and exports.
++  add_project_link_arguments('-Wl,--wrap=__emutls_get_address', language: ['c', 'cpp'])
++endif
+ if with_platform_android and get_option('platform-sdk-version') >= 29
+   # By default the NDK compiler, at least, emits emutls references instead of
+   # ELF TLS, even when building targeting newer API levels.  Make it actually do
+diff --git a/src/gallium/targets/dri/dri.sym.in b/src/gallium/targets/dri/dri.sym.in
+index d987668..d1902aa 100644
+--- a/src/gallium/targets/dri/dri.sym.in
++++ b/src/gallium/targets/dri/dri.sym.in
+@@ -6,8 +6,15 @@
+                 _mesa_glapi_get_proc_offset;
+                 _mesa_glapi_set_context;
+                 _mesa_glapi_set_dispatch;
+-                _mesa_glapi_tls_Context;
+-                _mesa_glapi_tls_Dispatch;
++                _mesa_glapi_tls_*;
++                # Slate (Android before API 29): the NDK emulates thread-local
++                # storage, and the two variables above are then reached
++                # through these control objects, by libGLES* as well
++                __emutls_v._mesa_glapi_tls_*;
++                # ... and through this library's copy of the emulation's run
++                # time, under a name nothing else has (meson.build, and
++                # shared-glapi/core.c)
++                __wrap___emutls_get_addres*;
+ 
+ 		ddebug_screen_create;
+ 		noop_screen_create;
+diff --git a/src/mesa/glapi/shared-glapi/core.c b/src/mesa/glapi/shared-glapi/core.c
+index 04a0caa..cae5d55 100644
+--- a/src/mesa/glapi/shared-glapi/core.c
++++ b/src/mesa/glapi/shared-glapi/core.c
+@@ -5,6 +5,7 @@
+  *    Chia-I Wu <olv@lunarg.com>
+  */
+ 
++#include "util/detect_os.h"
+ #include "glapi/glapi_priv.h"
+ 
+ struct mapi_stub {
+@@ -148,6 +149,19 @@ entry_get_public(int slot)
+ #endif /* defined(_GLAPI_ENTRY_ARCH_TLS_H) */
+ 
+ /* Current dispatch and current context variables */
++#if DETECT_OS_ANDROID && ANDROID_API_LEVEL < 29
++/* Slate: the one copy of the TLS emulation's run time that Mesa's libraries
++ * use (see the top meson.build) */
++void *__real___emutls_get_address(void *control);
++__attribute__((visibility("default"))) void *__wrap___emutls_get_address(void *control);
++
++void *
++__wrap___emutls_get_address(void *control)
++{
++   return __real___emutls_get_address(control);
++}
++#endif
++
+ __THREAD_INITIAL_EXEC struct _glapi_table *_mesa_glapi_tls_Dispatch
+    = (struct _glapi_table *)table_noop_array;
+ __THREAD_INITIAL_EXEC void *_mesa_glapi_tls_Context;

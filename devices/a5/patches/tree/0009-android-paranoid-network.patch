@@ -1,0 +1,153 @@
+diff --git a/include/linux/android_aid.h b/include/linux/android_aid.h
+new file mode 100644
+index 000000000..48efd7e99
+--- /dev/null
++++ b/include/linux/android_aid.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Android's group ids that the kernel itself has to know, for
++ * CONFIG_ANDROID_PARANOID_NETWORK.  They are fixed by Android
++ * (system/core/include/private/android_filesystem_config.h).
++ */
++#ifndef _LINUX_ANDROID_AID_H
++#define _LINUX_ANDROID_AID_H
++
++#include <linux/uidgid.h>
++
++#define AID_INET	KGIDT_INIT(3003)	/* may create AF_INET/AF_INET6 sockets */
++#define AID_NET_RAW	KGIDT_INIT(3004)	/* has CAP_NET_RAW */
++#define AID_NET_ADMIN	KGIDT_INIT(3005)	/* has CAP_NET_ADMIN */
++
++#endif
+diff --git a/net/Kconfig b/net/Kconfig
+index a629f92dc..00474dfc2 100644
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -102,6 +102,20 @@ config NET_HANDSHAKE_KUNIT_TEST
+ 	  For more information on KUnit and unit tests in general, refer
+ 	  to the KUnit documentation in Documentation/dev-tools/kunit/.
+ 
++config ANDROID_PARANOID_NETWORK
++	bool "Only allow certain groups to create sockets"
++	depends on INET
++	help
++	  Android's network permission model, as its own kernels had it up to
++	  Android 9 and as Android 8.1's userspace assumes: only a process in
++	  the group inet (3003) -- which is what the INTERNET permission gives
++	  an application -- or with CAP_NET_RAW may create an IPv4 or IPv6
++	  socket, and membership of net_raw (3004) / net_admin (3005) gives
++	  CAP_NET_RAW / CAP_NET_ADMIN in the initial user namespace.
++
++	  Without it every application has network access whatever its
++	  permissions.  Say N unless the userspace is Android 9 or older.
++
+ config INET
+ 	bool "TCP/IP networking"
+ 	help
+diff --git a/net/ipv4/af_inet.c b/net/ipv4/af_inet.c
+index b24d74616..593ba2674 100644
+--- a/net/ipv4/af_inet.c
++++ b/net/ipv4/af_inet.c
+@@ -249,6 +249,20 @@ EXPORT_SYMBOL(inet_listen);
+  *	Create an inet socket.
+  */
+ 
++#ifdef CONFIG_ANDROID_PARANOID_NETWORK
++#include <linux/android_aid.h>
++
++static inline bool current_has_network(void)
++{
++	return in_egroup_p(AID_INET) || capable(CAP_NET_RAW);
++}
++#else
++static inline bool current_has_network(void)
++{
++	return true;
++}
++#endif
++
+ static int inet_create(struct net *net, struct socket *sock, int protocol,
+ 		       int kern)
+ {
+@@ -260,6 +274,9 @@ static int inet_create(struct net *net, struct socket *sock, int protocol,
+ 	int try_loading_module = 0;
+ 	int err;
+ 
++	if (!kern && !current_has_network())
++		return -EACCES;
++
+ 	if (protocol < 0 || protocol >= IPPROTO_MAX)
+ 		return -EINVAL;
+ 
+diff --git a/net/ipv6/af_inet6.c b/net/ipv6/af_inet6.c
+index ba69b86f1..d1ff56afb 100644
+--- a/net/ipv6/af_inet6.c
++++ b/net/ipv6/af_inet6.c
+@@ -117,6 +117,20 @@ void inet6_sock_destruct(struct sock *sk)
+ }
+ EXPORT_SYMBOL_GPL(inet6_sock_destruct);
+ 
++#ifdef CONFIG_ANDROID_PARANOID_NETWORK
++#include <linux/android_aid.h>
++
++static inline bool current_has_network(void)
++{
++	return in_egroup_p(AID_INET) || capable(CAP_NET_RAW);
++}
++#else
++static inline bool current_has_network(void)
++{
++	return true;
++}
++#endif
++
+ static int inet6_create(struct net *net, struct socket *sock, int protocol,
+ 			int kern)
+ {
+@@ -129,6 +143,9 @@ static int inet6_create(struct net *net, struct socket *sock, int protocol,
+ 	int try_loading_module = 0;
+ 	int err;
+ 
++	if (!kern && !current_has_network())
++		return -EACCES;
++
+ 	if (protocol < 0 || protocol >= IPPROTO_MAX)
+ 		return -EINVAL;
+ 
+diff --git a/security/commoncap.c b/security/commoncap.c
+index cefad323a..e8a6f8519 100644
+--- a/security/commoncap.c
++++ b/security/commoncap.c
+@@ -25,6 +25,7 @@
+ #include <linux/binfmts.h>
+ #include <linux/personality.h>
+ #include <linux/mnt_idmapping.h>
++#include <linux/android_aid.h>
+ #include <uapi/linux/lsm.h>
+ 
+ /*
+@@ -69,6 +70,23 @@ int cap_capable(const struct cred *cred, struct user_namespace *targ_ns,
+ {
+ 	struct user_namespace *ns = targ_ns;
+ 
++#ifdef CONFIG_ANDROID_PARANOID_NETWORK
++	/*
++	 * Android up to 9: its network daemons run under their own uid with
++	 * no capabilities and are given these two by group instead.
++	 */
++	if (targ_ns == &init_user_ns && cred->user_ns == &init_user_ns) {
++		if (cap == CAP_NET_RAW &&
++		    (gid_eq(cred->egid, AID_NET_RAW) ||
++		     groups_search(cred->group_info, AID_NET_RAW)))
++			return 0;
++		if (cap == CAP_NET_ADMIN &&
++		    (gid_eq(cred->egid, AID_NET_ADMIN) ||
++		     groups_search(cred->group_info, AID_NET_ADMIN)))
++			return 0;
++	}
++#endif
++
+ 	/* See if cred has the capability in the target user namespace
+ 	 * by examining the target user namespace and all of the target
+ 	 * user namespace's parents.

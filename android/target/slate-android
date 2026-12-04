@@ -1,0 +1,576 @@
+#!/bin/sh
+# slate-android -- start Android beside the boot's own Linux, on the iPad.
+#
+#   slate-android start        mount the store, /system and /data; start Android
+#   slate-android stop         stop Android, unmount, give the console back
+#   slate-android status       what is mounted and running, and the memory
+#   slate-android shell [CMD]  a root shell (or CMD) inside Android
+#   slate-android logcat [..]  Android's log
+#   slate-android boot         `start`, for stage 2: waits for the store first
+#   slate-android battery      the battery's log of this session (a line a minute)
+#   slate-android wifi-restart power the Wi-Fi chip off and on under Android
+#
+# The kernel boots Cascadia's initramfs as it always has: stage 1 brings the
+# USB gadget and its network up, stage 2 ssh and the digitizer.  Android's
+# init then runs as PID 1 of a PID namespace of its own, chroot-ed into a
+# small tmpfs holding its ramdisk, with /system (a SquashFS image) and /data
+# (an ext4 image) mounted through loop devices.  Where those two files live
+# is the only thing that differs between a store on the computer (the cable)
+# and one on the iPad (its own flash): /etc/slate-android/store.conf, and
+# STORE_KIND=auto, the default, which takes the computer's if it answers.
+#
+# Not pivot_root: the boot's root is the initramfs (rootfs), which the
+# kernel will not pivot away from.  chroot is enough -- every mount Android
+# makes is by path, and the tmpfs is a mount point, so "/" behaves as one.
+set -u
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+A=/android                       # Android's root, a tmpfs
+ST=/mnt/store                    # where the images are
+RUN=/run/slate-android
+CONF=/etc/slate-android/store.conf
+
+# auto: the computer over the cable if its store answers (nfs), else the
+# tablet's own flash (flash).
+#   nfs    the userspace NFS server (android/scripts/store.sh) on its own port
+#   flash  files on iOS's System partition, put there by iOS, read here with
+#          k93nand (android/nand): nothing on this side writes to the flash
+#   dir    a directory that is already there;  none: three sources named below
+STORE_KIND=auto
+# auto's patience with a computer that is on the cable but does not answer yet
+STORE_WAIT=20
+STORE_NFS=10.55.0.1:/store
+STORE_NFS_OPTS=vers=3,proto=tcp,port=12049,mountport=12049,mountproto=tcp,nolock,hard,timeo=150,retrans=3,rsize=65536,wsize=65536,noatime
+# The system and data images as network block devices from the same server
+# ("HOST PORT"; exports "system" and "data").  Empty: the image files over
+# NFS through loop devices -- which loses writes when memory is short (the
+# loop driver's worker threads, and the NFS client's allocations in them),
+# so that is the fallback, with a warning, and not the way.
+STORE_NBD="10.55.0.1 12050"
+DATA_NBD_NAME=data               # "seed": the working copy a data seed is made from
+ZRAM_MB=320
+# Interfaces of the outer Linux whose subnet must stay reachable under netd
+# (see host_release): the cable.  The emulator names its eth0.
+KEEP_IFACES=usb0
+# The three pieces, each a file (mounted through a loop device) or a block
+# device (mounted as it is).  By default they are files in the store;
+# STORE_KIND=none with all three named is a tablet whose storage is its own.
+SYSTEM_SRC=$ST/system.sfs
+DATA_SRC=$ST/data.img
+RAMDISK_SRC=$ST/ramdisk.img
+# The GPU driver's data (the "pack": devices/a5/docs/GPU.md).  It is made
+# from Apple's firmware, so it is in no image: a directory, bound over
+# /vendor/etc/sgx2d if it is there.  Without it applications get the
+# software GL (SwiftShader), and everything else is as it was.
+GPU_PACK=$ST/gpu/sgx2d
+# The flash store: the LwVM partition, the block device k93nand serves it on
+# (nbd0 and nbd1 are the computer's), where it is mounted, the directory in it.
+FLASH_PART=System
+FLASH_NBD=/dev/nbd4
+FLASH_MNT=/mnt/ios
+FLASH_DIR=slate
+# /data.  image: DATA_SRC, a file or a block device, as it always was.
+# ram: memory (a tmpfs, which the compressed swap takes when it is cold) laid
+# over DATA_SEED, a read-only SquashFS of a prepared /data, if there is one.
+# What Android writes is gone at the next start.  A flash store has no
+# writable part yet, so it is `ram` there unless the configuration says more.
+DATA_KIND=
+DATA_SEED=
+DATA_RAM_MB=256
+# Memory.  Android's own init sets swappiness 100 and page-cluster 0
+# (init.k93.rc); a value here is written again once Android is up.
+# LRU_GEN=y: the kernel's multi-generational LRU, if it was built in.
+VM_SWAPPINESS=
+LRU_GEN=
+# The guard (one background loop while Android runs): the Wi-Fi chip's bus
+# watched and the chip restarted if it hangs; a line a minute about the
+# battery in $RUN/battery.log.  0 turns either off.
+WIFI_GUARD=1
+WIFI_GUARD_MAX=3
+BATTERY_LOG=1
+[ -r "$CONF" ] && . "$CONF"
+
+say() { echo "slate-android: $*"; echo "slate-android: $*" > /dev/kmsg 2>/dev/null; }
+die() { say "$*"; exit 1; }
+initpid() { [ -s $RUN/pid ] && kill -0 "$(cat $RUN/pid)" 2>/dev/null && cat $RUN/pid; }
+mounted() { awk -v d="$1" '$2 == d { f = 1 } END { exit !f }' /proc/mounts; }
+
+zram_on() {
+    [ -e /sys/block/zram0 ] || { say "no zram in this kernel"; return 0; }
+    grep -q zram0 /proc/swaps 2>/dev/null && return 0
+    echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null
+    echo "${ZRAM_MB}M" > /sys/block/zram0/disksize || return 0
+    mkswap /dev/zram0 >/dev/null 2>&1 && swapon -p 100 /dev/zram0 \
+        && say "zram: ${ZRAM_MB} MB of compressed swap"
+}
+
+nbd_size() { cat "/sys/block/${1#/dev/}/size" 2>/dev/null || echo 0; }
+
+# Is someone on the other end of the cable?  (stage 1 waited for that.)
+cable_up() {
+    for u in /sys/class/udc/*/state; do
+        [ "$(cat "$u" 2>/dev/null)" = configured ] && return 0
+    done
+    return 1
+}
+
+# Does the computer's store answer?  A connection that is accepted and then
+# says nothing (the NFS server) ends in the outer timeout: that is a yes.
+store_answers() {
+    set -- $STORE_NBD
+    [ $# = 2 ] || set -- "${STORE_NFS%%:*}" 12049
+    timeout 4 nc -w 2 "$1" "$2" </dev/null >/dev/null 2>&1
+    r=$?
+    [ $r = 0 ] || [ $r -ge 124 ]
+}
+
+# iOS's System partition, read-only, from the tablet's own flash.  k93nand
+# must never be killed with KILL, nor in the middle of a read by anything
+# else: it stops between pages on TERM (android/nand/README.md).
+flash_mount() {
+    mounted $FLASH_MNT && return 0
+    command -v k93nand >/dev/null || { say "no k93nand in this image"; return 1; }
+    [ -b $FLASH_NBD ] || { say "no $FLASH_NBD"; return 1; }
+    if [ "$(nbd_size $FLASH_NBD)" -le 0 ]; then
+        mkdir -p $RUN
+        K93NAND_PIDFILE=$RUN/k93nand.pid setsid k93nand serve -n "${FLASH_NBD#/dev/nbd}" "$FLASH_PART" \
+            >$RUN/k93nand.log 2>&1 </dev/null &
+        n=0
+        while [ $n -lt 300 ] && [ "$(nbd_size $FLASH_NBD)" -le 0 ]; do
+            [ $n -gt 20 ] && ! pgrep -x k93nand >/dev/null && break
+            n=$((n+1)); usleep 100000
+        done
+        [ "$(nbd_size $FLASH_NBD)" -gt 0 ] || { say "k93nand did not serve $FLASH_PART: $(tail -n 1 $RUN/k93nand.log 2>/dev/null)"; return 1; }
+        say "flash: $(grep -m 1 'logical blocks' $RUN/k93nand.log | sed 's/^k93nand: //')"
+    fi
+    mkdir -p $FLASH_MNT
+    mount -t hfsplus -o ro $FLASH_NBD $FLASH_MNT || { say "iOS's $FLASH_PART did not mount"; return 1; }
+}
+
+flash_umount() {
+    mounted $FLASH_MNT && { umount $FLASH_MNT 2>/dev/null || umount -l $FLASH_MNT; }
+    p=$(cat $RUN/k93nand.pid 2>/dev/null)
+    if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then
+        kill -TERM "$p"
+        n=0; while kill -0 "$p" 2>/dev/null && [ $n -lt 300 ]; do usleep 100000; n=$((n+1)); done
+        kill -0 "$p" 2>/dev/null && say "k93nand (pid $p) is still stopping: leave it, do not kill it"
+    fi
+    rm -f $RUN/k93nand.pid
+}
+
+# auto: decide once per start, and say which
+store_pick() {
+    [ "$STORE_KIND" = auto ] || return 0
+    if cable_up; then
+        n=0
+        while [ $n -lt "$STORE_WAIT" ]; do
+            if store_answers; then STORE_KIND=nfs; say "store: the computer, on the cable"; return 0; fi
+            n=$((n+4)); sleep 2
+        done
+        say "store: a cable, but no store on the computer after ${STORE_WAIT} s"
+    else
+        say "store: no computer on the cable"
+    fi
+    if flash_mount && [ -s $FLASH_MNT/$FLASH_DIR/system.sfs ]; then
+        STORE_KIND=flash; say "store: the tablet's own flash ($FLASH_PART:/$FLASH_DIR)"; return 0
+    fi
+    flash_umount
+    STORE_KIND=nfs
+    say "store: nothing on the flash either; waiting for the computer"
+}
+
+store_mount() {
+    mounted $ST && return 0
+    mkdir -p $ST
+    case "$STORE_KIND" in
+        none) return 0 ;;
+        nfs) mount -t nfs -o "$STORE_NFS_OPTS" "$STORE_NFS" $ST ;;
+        dir) mount --bind "$STORE_DIR" $ST ;;
+        flash) flash_mount && [ -d $FLASH_MNT/$FLASH_DIR ] && mount --bind $FLASH_MNT/$FLASH_DIR $ST ;;
+        *) die "unknown STORE_KIND=$STORE_KIND" ;;
+    esac
+}
+
+# image_mount IMAGE DIR FSTYPE: a read-only image, a block device or a file.
+# A file goes through a loop device that reads it with direct I/O
+# (slate-loop.c says why: `mount -o loop` kept the whole compressed system
+# image in memory beside what was decompressed from it).
+image_mount() {
+    if [ -b "$1" ]; then mount -t "$3" -o ro "$1" "$2"; return; fi
+    if command -v slate-loop >/dev/null; then
+        m=$(slate-loop "$1" "$2" "$3" 2>&1) && { say "image: $m"; return 0; }
+        say "image: $m -- mounting it through the page cache instead"
+    fi
+    mount -t "$3" -o loop,ro "$1" "$2"
+}
+
+# /data on a block device or an image file.  Repaired first, as it must be
+# after any stop that was not a shutdown: e2fsck -p replays the journal and
+# mends what is safe to mend by itself (exit 0 to 3).  Anything worse is not
+# mounted and not touched further -- a person repairs it -- and is no reason
+# not to start.
+data_image() {
+    lo=loop,; [ -b "$DATA_SRC" ] && lo=
+    if [ -x /sbin/e2fsck ]; then
+        e2fsck -p "$DATA_SRC" > $RUN/data-fsck.log 2>&1; rc=$?
+        case $rc in
+            0) grep -q -i "recovering journal" $RUN/data-fsck.log 2>/dev/null \
+                   && say "data: the journal was replayed after an unclean stop; the filesystem is clean" ;;
+            1|2|3) say "data: mended after an unclean stop (e2fsck $rc)" ;;
+            *) say "data: $DATA_SRC cannot be mended automatically (e2fsck $rc, $RUN/data-fsck.log): not mounted, left for a person to repair"; return 1 ;;
+        esac
+    fi
+    mount -t ext4 -o "${lo}noatime,nosuid,nodev" "$DATA_SRC" $A/data
+}
+
+# /data in memory, over the seed if there is one
+data_ram() {
+    seed=${DATA_SEED:-$ST/data-seed.sfs}
+    mkdir -p /mnt/data-rw
+    mounted /mnt/data-rw || mount -t tmpfs -o "mode=755,size=${DATA_RAM_MB}m" data-rw /mnt/data-rw || return 1
+    mkdir -p /mnt/data-rw/upper /mnt/data-rw/work
+    if [ -s "$seed" ]; then
+        mkdir -p /mnt/data-seed
+        mounted /mnt/data-seed || image_mount "$seed" /mnt/data-seed squashfs || return 1
+        # redirect_dir: Android renames directories that came from the seed;
+        # metacopy: a change of owner or label must not copy the file into memory
+        mount -t overlay -o "lowerdir=/mnt/data-seed,upperdir=/mnt/data-rw/upper,workdir=/mnt/data-rw/work,redirect_dir=on,metacopy=on,noatime,nosuid,nodev" \
+            data $A/data || return 1
+        say "data: in memory (up to ${DATA_RAM_MB} MB) over $seed -- what Android writes is gone at the next start"
+    else
+        chown 1000:1000 /mnt/data-rw/upper; chmod 771 /mnt/data-rw/upper
+        mount --bind /mnt/data-rw/upper $A/data || return 1
+        say "data: in memory (up to ${DATA_RAM_MB} MB), empty: no seed at $seed -- a first start every time"
+    fi
+}
+
+# nbd_attach NAME DEVICE: the server's export NAME on DEVICE
+nbd_attach() {
+    [ -n "$STORE_NBD" ] && [ -b "$2" ] && command -v nbd-client >/dev/null || return 1
+    [ "$(nbd_size "$2")" -gt 0 ] && return 0
+    # (the client goes to the background by itself once the device is set up)
+    nbd-client -N "$1" $STORE_NBD "$2" >/dev/null 2>&1 || return 1
+    n=0
+    while [ $n -lt 30 ]; do
+        [ "$(nbd_size "$2")" -gt 0 ] && return 0
+        n=$((n+1)); usleep 100000
+    done
+    return 1
+}
+
+nbd_detach() {
+    for d in /dev/nbd1 /dev/nbd0; do
+        [ -b $d ] && [ "$(nbd_size $d)" -gt 0 ] && nbd-client -d $d >/dev/null 2>&1
+    done
+    return 0
+}
+
+# The screen, the buttons and the Wi-Fi radio are Android's from here on.
+host_release() {
+    for p in cascadia-ui-session cascadia-ui slate-splash fbkeyboard p105-keys task-killer; do
+        pkill -x "$p" 2>/dev/null
+    done
+    # The codec's master volume is the Linux edition's volume (its key
+    # daemon, killed above, moves it) and boots 14 dB below full.  Android
+    # has its own volume, in software, on top: so the master goes to its
+    # 0 dB (62: iOS's own full scale) and Android's slider is the whole
+    # range.  Left alone, "full volume" in Android was 14 dB short.
+    if command -v amixer >/dev/null && grep -q iPad2 /proc/asound/cards 2>/dev/null; then
+        amixer -q -c iPad2 cset name='Master Playback Volume' 62 2>/dev/null \
+            && say "sound: the codec's master volume at 0 dB; the volume is Android's"
+    fi
+    # the remembered-network supplicant of the Linux edition: Android runs
+    # its own on wlan0
+    [ -s /run/wifi/udhcpc.pid ] && kill "$(cat /run/wifi/udhcpc.pid)" 2>/dev/null
+    [ -s /run/wifi/wpa.pid ] && kill "$(cat /run/wifi/wpa.pid)" 2>/dev/null
+    pkill -x wpa_supplicant 2>/dev/null
+    ip addr flush dev wlan0 2>/dev/null
+    ip link set wlan0 down 2>/dev/null
+    # the text console off the framebuffer
+    for v in /sys/class/vtconsole/vtcon*; do
+        grep -q "frame buffer" "$v/name" 2>/dev/null && echo 0 > "$v/bind" 2>/dev/null
+    done
+    # The cable's network must survive netd.  netd replaces the routing
+    # rules with its own, in which unmarked traffic follows Android's
+    # default network -- so once Wi-Fi is up, replies to the computer on
+    # 10.55.0.0/24 (ssh, the NFS store) would leave by Wi-Fi.  The local
+    # table is looked up before every rule of netd's and is never flushed.
+    for i in $KEEP_IFACES; do
+        cidr=$(ip -o -4 addr show "$i" 2>/dev/null | awk '{print $4}' | head -n 1)
+        [ -n "$cidr" ] || continue
+        net=$(ipcalc -n "$cidr" 2>/dev/null | sed 's/NETWORK=//')
+        [ -n "$net" ] && ip route replace "$net/${cidr#*/}" dev "$i" table local 2>/dev/null
+    done
+}
+
+# ---- the guard -------------------------------------------------------
+# The Wi-Fi chip sits behind an SD host whose driver (sdhci-apple-s5l)
+# counts what goes wrong on the bus.  On 2026-12-03 the chip hung at a
+# start and stayed hung -- 100,000 errors, Android unusable -- until its
+# controller was unbound and bound again by hand.  That is done here when
+# the driver says its data buffer is out of step, or errors arrive by the
+# dozen, in two looks ten seconds apart.
+SDIO_DEV=30000000.sdio
+SDIO_DRV=/sys/bus/platform/drivers/sdhci-apple-s5l
+SDIO_PAR=/sys/module/sdhci_apple_s5l/parameters
+
+in_android() { ( inside /system/bin/sh -c "$*" ) 2>/dev/null; }
+
+wifi_restart() {
+    say "wifi: $1 -- restarting the chip (its controller unbound and bound)"
+    on=$(in_android 'settings get global wifi_on' | tr -d '\r')
+    in_android 'svc wifi disable'
+    sleep 4
+    echo $SDIO_DEV > $SDIO_DRV/unbind 2>/dev/null
+    sleep 1
+    echo $SDIO_DEV > $SDIO_DRV/bind 2>/dev/null
+    n=0
+    while [ $n -lt 30 ] && [ ! -e /sys/class/net/wlan0 ]; do sleep 1; n=$((n+1)); done
+    if [ -e /sys/class/net/wlan0 ]; then say "wifi: the chip is back after $n s"
+    else say "wifi: the chip did not come back in 30 s"; fi
+    [ "$on" = 0 ] || in_android 'svc wifi enable'
+}
+
+battery_line() {
+    b=/sys/class/power_supply/battery
+    [ -r $b/capacity ] || return 0
+    echo "$(date +%s) $(cut -d. -f1 /proc/uptime) $(cat $b/capacity) $(cat $b/voltage_now) $(cat $b/current_now) $(cat $b/charge_now) $(cat $b/temp) $(cat $b/status) $(cat /sys/class/power_supply/apple-pmu-usb/online 2>/dev/null) $(cat /sys/class/backlight/apple-pmu-wled/brightness 2>/dev/null)"
+}
+
+guard() {
+    tick=0; bad=0; restarts=0
+    last=$(cat $SDIO_PAR/errors 2>/dev/null || echo 0)
+    [ "$BATTERY_LOG" = 1 ] && battery_line > $RUN/battery.log
+    # the start, timed: until Android says its boot is complete (5 minutes
+    # at most), and how much of the system image that took
+    t0=$(cat $RUN/start-uptime 2>/dev/null || echo 0); n=0
+    dev=$(awk -v d="$A/system" '$2 == d { print $1 }' /proc/mounts | head -n 1)
+    s0=$(awk '{ print $3 }' "/sys/block/${dev#/dev/}/stat" 2>/dev/null || echo 0)
+    while [ $n -lt 300 ] && initpid >/dev/null; do
+        [ "$(in_android 'getprop sys.boot_completed' | tr -d '\r')" = 1 ] && break
+        sleep 1; n=$((n+1))
+    done
+    if [ $n -lt 300 ] && initpid >/dev/null; then
+        now=$(cut -d. -f1 /proc/uptime)
+        mib=$(awk -v s0="${s0:-0}" '{ printf "%d", ($3 - s0) / 2048 }' "/sys/block/${dev#/dev/}/stat" 2>/dev/null)
+        say "boot: Android's boot completed $((now - t0)) s after its init started, $now s after the kernel; ${mib:-?} MiB read from the system image ($(cat $RUN/store-kind 2>/dev/null))"
+        echo "$((now - t0)) $now ${mib:-0}" > $RUN/boot-time
+    else
+        say "boot: Android has not completed its boot after 300 s"
+    fi
+    last=$(cat $SDIO_PAR/errors 2>/dev/null || echo 0)
+    while initpid >/dev/null; do
+        sleep 10
+        tick=$((tick+1))
+        if [ "$WIFI_GUARD" = 1 ] && [ -r $SDIO_PAR/errors ]; then
+            e=$(cat $SDIO_PAR/errors); o=$(cat $SDIO_PAR/out_of_step 2>/dev/null)
+            why=
+            [ $((e - last)) -ge 50 ] && why="$((e - last)) bus errors in 10 s"
+            [ "$o" = Y ] && why="the bus's data buffer is out of step"
+            last=$e
+            if [ -n "$why" ]; then bad=$((bad+1)); else bad=0; fi
+            if [ $bad -ge 2 ]; then
+                bad=0
+                if [ $restarts -lt "$WIFI_GUARD_MAX" ]; then
+                    restarts=$((restarts+1))
+                    wifi_restart "$why"
+                    last=$(cat $SDIO_PAR/errors 2>/dev/null || echo 0)
+                elif [ $restarts = "$WIFI_GUARD_MAX" ]; then
+                    restarts=$((restarts+1))
+                    say "wifi: $why again after $WIFI_GUARD_MAX restarts -- left alone (slate-android wifi-restart tries once more)"
+                fi
+            fi
+        fi
+        # what Android's own init set at its start may be changed only now
+        if [ $tick = 3 ]; then
+            [ -n "$VM_SWAPPINESS" ] && echo "$VM_SWAPPINESS" > /proc/sys/vm/swappiness 2>/dev/null
+            if [ -n "$LRU_GEN" ] && [ -w /sys/kernel/mm/lru_gen/enabled ]; then
+                echo "$LRU_GEN" > /sys/kernel/mm/lru_gen/enabled 2>/dev/null
+            fi
+            say "memory: swappiness $(cat /proc/sys/vm/swappiness), page-cluster $(cat /proc/sys/vm/page-cluster), lru_gen $(cat /sys/kernel/mm/lru_gen/enabled 2>/dev/null || echo 'not in this kernel')"
+        fi
+        [ "$BATTERY_LOG" = 1 ] && [ $((tick % 6)) = 0 ] && battery_line >> $RUN/battery.log
+    done
+}
+
+battery() {
+    [ -s $RUN/battery.log ] || die "no battery log (Android not started by this launcher, or BATTERY_LOG=0)"
+    echo "# time uptime_s percent microvolts microamps charge_uAh temp_0.1C status usb_online backlight"
+    cat $RUN/battery.log
+}
+
+# One start at a time: stage 2 starts Android by itself (`boot`) and someone
+# on ssh may type `start` while it is still waiting for the store.
+lock() {
+    mkdir -p $RUN
+    if ! mkdir $RUN/starting 2>/dev/null; then
+        op=$(cat $RUN/starting/pid 2>/dev/null)
+        [ -n "$op" ] && kill -0 "$op" 2>/dev/null && die "a start is already in progress (pid $op)"
+        rm -rf $RUN/starting; mkdir $RUN/starting || die "cannot take $RUN/starting"
+    fi
+    echo $$ > $RUN/starting/pid
+    trap 'rm -rf $RUN/starting' EXIT
+}
+
+start() {
+    initpid >/dev/null && die "already running (pid $(initpid))"
+    [ -e /dev/binder ] || [ -d /sys/module/binder ] || grep -qw binder /proc/misc 2>/dev/null \
+        || die "this kernel has no binder: boot the Android edition's (CASCADIA_EDITION=android ./cascadia k93 build)"
+    mkdir -p $RUN
+    zram_on
+    store_pick
+    store_mount || die "the store did not mount ($STORE_KIND)"
+    echo "$STORE_KIND" > $RUN/store-kind
+    [ -n "$DATA_KIND" ] || { DATA_KIND=image; [ "$STORE_KIND" = flash ] && DATA_KIND=ram; }
+    if [ "$STORE_KIND" = nfs ] && [ -n "$STORE_NBD" ] && ! mounted $A/data && ! mounted $A/system; then
+        if nbd_attach system /dev/nbd0 && nbd_attach "$DATA_NBD_NAME" /dev/nbd1; then
+            SYSTEM_SRC=/dev/nbd0; DATA_SRC=/dev/nbd1
+            say "system and data: network block devices from $STORE_NBD"
+        else
+            nbd_detach
+            say "WARNING: no network block devices from $STORE_NBD (android/scripts/store.sh up).  Using the image files over NFS: writes to /data can be lost when memory is short"
+        fi
+    fi
+    [ "$DATA_KIND" = ram ] && DATA_SRC=
+    for f in "$RAMDISK_SRC" "$SYSTEM_SRC" $DATA_SRC; do
+        [ -b "$f" ] || [ -s "$f" ] || die "no $f"
+    done
+
+    if ! mounted $A; then
+        mkdir -p $A && mount -t tmpfs -o mode=755,size=24m android-root $A || die "no tmpfs for $A"
+        # (a block device holding the gzip is padded: zcat complains at the
+        # padding after the archive has already come out whole)
+        ( cd $A && zcat "$RAMDISK_SRC" 2>/dev/null | cpio -idmu 2>/dev/null )
+        [ -x $A/init ] || die "$RAMDISK_SRC did not unpack to a ramdisk with /init"
+        # development: files to lay over the ramdisk (an init script under
+        # test) without building a new one
+        [ -d /etc/slate-android/ramdisk.d ] && cp -a /etc/slate-android/ramdisk.d/. $A/
+    fi
+    mkdir -p $A/system $A/data $A/host
+    mounted $A/system || image_mount "$SYSTEM_SRC" $A/system squashfs || die "$SYSTEM_SRC did not mount"
+    if mounted $A/data; then :
+    elif [ "$DATA_KIND" = ram ]; then
+        data_ram || die "no /data in memory"
+    else
+        if data_image; then echo image > $RUN/data-kind
+        else
+            say "data: starting in memory instead -- NOTHING of this session will be kept"
+            echo ram-fallback > $RUN/data-kind
+            data_ram || die "no /data in memory either"
+        fi
+    fi
+    if [ -r "$GPU_PACK/pack.txt" ] && [ -d $A/system/vendor/etc/sgx2d ]; then
+        mounted $A/system/vendor/etc/sgx2d || mount --bind "$GPU_PACK" $A/system/vendor/etc/sgx2d \
+            || say "the GPU pack $GPU_PACK did not mount: software GL"
+    else
+        say "no GPU pack at $GPU_PACK (or an image without the GPU driver): software GL"
+    fi
+    # slate-cloud's disk is an image on the server.  Until slate-cloud has
+    # mounted the share again, vold must not go looking for it: it would
+    # make an empty disk of its own where the link points.
+    rm -f $A/data/misc/vold/virtual_disk $A/data/property/persist.sys.virtual_disk
+
+    host_release
+
+    # unshare -f: its child is PID 1 of the new PID namespace, and exec
+    # keeps the PID, so /init is PID 1 as it expects.  A private mount
+    # namespace keeps Android's hundreds of mounts out of this one.
+    #
+    # Inside it Android's root is moved onto / before the chroot, the way
+    # switch_root does it (pivot_root refuses an initramfs).  A chroot alone
+    # is not enough: zygote makes a mount namespace of its own, the files
+    # it opened before that then belong to mounts outside its root, and the
+    # kernel names such a file by its full path from the namespace's real
+    # root -- "/android/system/framework/..." -- which zygote's list of
+    # allowed descriptors does not know.  With the root moved onto /, both
+    # names are the same.
+    # (env and chroot by their full paths: after the move only this
+    # process's root still leads to them, and env -i leaves Android's PATH.)
+    chroot_bin=$(command -v chroot) || die "no chroot in this image"
+    env_bin=$(command -v env) || die "no env in this image"
+    setsid unshare -m -p -f --propagation private /bin/sh -c "
+        cd $A && mount --move $A / || exit 97
+        exec $env_bin -i PATH=/sbin:/system/sbin:/system/bin:/system/xbin:/vendor/bin \\
+            $chroot_bin . /init" </dev/null >$RUN/init.out 2>&1 &
+    up=$!
+    n=0
+    while [ $n -lt 50 ]; do
+        c=$(pgrep -P "$up" 2>/dev/null | head -n 1)
+        [ -n "$c" ] && break
+        n=$((n+1)); usleep 100000
+    done
+    [ -n "${c:-}" ] || die "Android's init did not start (see $RUN/init.out)"
+    echo "$c" > $RUN/pid
+    cut -d. -f1 /proc/uptime > $RUN/start-uptime
+    echo "$up" > $RUN/unshare.pid
+    say "Android's init is pid $c here (1 in its namespace)"
+    ( trap '' HUP; guard ) </dev/null >/dev/null 2>&1 &
+    echo $! > $RUN/guard.pid
+}
+
+stop() {
+    if p=$(initpid); then
+        say "stopping Android (pid $p)"
+        kill -KILL "$p" 2>/dev/null      # PID 1 of a namespace: everything in it dies with it
+        n=0; while kill -0 "$p" 2>/dev/null && [ $n -lt 50 ]; do usleep 100000; n=$((n+1)); done
+    fi
+    g=$(cat $RUN/guard.pid 2>/dev/null); [ -n "$g" ] && kill "$g" 2>/dev/null
+    rm -f $RUN/pid $RUN/unshare.pid $RUN/guard.pid
+    sync
+    for m in $A/data /mnt/data-seed /mnt/data-rw $A/system/vendor/etc/sgx2d $A/system $A; do
+        mounted $m && { umount $m 2>/dev/null || umount -l $m; }
+    done
+    nbd_detach
+    mounted $ST && { umount $ST 2>/dev/null || umount -l $ST; }
+    flash_umount
+    rm -f $RUN/store-kind $RUN/data-kind $RUN/start-uptime $RUN/boot-time
+    for v in /sys/class/vtconsole/vtcon*; do
+        grep -q "frame buffer" "$v/name" 2>/dev/null && echo 1 > "$v/bind" 2>/dev/null
+    done
+    say "stopped"
+}
+
+status() {
+    if p=$(initpid); then echo "Android: running, init pid $p"
+    elif op=$(cat $RUN/starting/pid 2>/dev/null) && kill -0 "$op" 2>/dev/null; then echo "Android: starting (pid $op)"
+    else echo "Android: not running"; fi
+    [ -s $RUN/store-kind ] && echo "store: $(cat $RUN/store-kind)"
+    [ -s $RUN/boot-time ] && echo "boot: completed $(cut -d' ' -f1 $RUN/boot-time) s after Android's init started, $(cut -d' ' -f3 $RUN/boot-time) MiB of the system image read"
+    [ -r $SDIO_PAR/errors ] && echo "wifi bus: $(cat $SDIO_PAR/errors) errors, realigned $(cat $SDIO_PAR/realigned), failed $(cat $SDIO_PAR/unaligned), out of step $(cat $SDIO_PAR/out_of_step)"
+    [ "$(cat $RUN/data-kind 2>/dev/null)" = ram-fallback ] && echo "data: IN MEMORY -- the image could not be mended ($RUN/data-fsck.log)"
+    for m in $ST $A $A/system $A/data; do
+        mounted $m && echo "mounted: $m" || echo "not mounted: $m"
+    done
+    mounted /mnt/data-rw && echo "data: in memory ($(df -m /mnt/data-rw | awk 'NR == 2 { print $3 " of " $2 " MB" }'))"
+    awk '$2 == "/android/system" || $2 == "/android/data" { print "  " $2 ": " $1 }' /proc/mounts
+    grep -E "^(MemTotal|MemFree|MemAvailable|Cached|SwapTotal|SwapFree):" /proc/meminfo
+    [ -e /sys/block/zram0/mm_stat ] && echo "zram mm_stat: $(cat /sys/block/zram0/mm_stat)"
+}
+
+inside() {
+    p=$(initpid) || die "Android is not running"
+    # -r: the namespace's root is still the initramfs; Android's is init's
+    exec nsenter -t "$p" -m -p -r -w -- /system/bin/env -i \
+        PATH=/sbin:/system/sbin:/system/bin:/system/xbin:/vendor/bin \
+        ANDROID_ROOT=/system ANDROID_DATA=/data HOME=/ TERM="${TERM:-vt100}" "$@"
+}
+
+case "${1:-}" in
+    start)  lock; start ;;
+    stop)   stop ;;
+    status) status ;;
+    shell)  shift; [ $# -gt 0 ] && inside /system/bin/sh -c "$*" || inside /system/bin/sh ;;
+    logcat) shift; inside /system/bin/logcat "$@" ;;
+    battery) battery ;;
+    wifi-restart) initpid >/dev/null || die "Android is not running"; wifi_restart "asked for" ;;
+    boot)
+        lock
+        # the computer may still be giving its end of the cable an address
+        mkdir -p $RUN
+        store_pick
+        n=0
+        if [ "$STORE_KIND" = nfs ]; then
+            while [ $n -lt 30 ] && ! store_mount 2>/dev/null; do n=$((n+1)); sleep 2; done
+        fi
+        start ;;
+    *) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

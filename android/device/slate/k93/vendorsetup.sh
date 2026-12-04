@@ -1,0 +1,1 @@
+add_lunch_combo slate_k93-userdebug

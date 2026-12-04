@@ -1,0 +1,248 @@
+diff --git a/core/java/android/transition/TransitionUtils.java b/core/java/android/transition/TransitionUtils.java
+index 084b79d5..b49ceb01 100644
+--- a/core/java/android/transition/TransitionUtils.java
++++ b/core/java/android/transition/TransitionUtils.java
+@@ -128,6 +128,20 @@ public class TransitionUtils {
+         }
+         int bitmapWidth = (int) (width * scale);
+         int bitmapHeight = (int) (height * scale);
++        if (!ThreadedRenderer.isAvailable()) {
++            // Slate OS, software rendering: no render thread to draw a
++            // hardware bitmap with; the same picture in an ordinary one.
++            if (bitmapWidth <= 0 || bitmapHeight <= 0) {
++                return null;
++            }
++            Bitmap swBitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight,
++                    Bitmap.Config.ARGB_8888);
++            Rect bounds = drawable.copyBounds();
++            drawable.setBounds(0, 0, bitmapWidth, bitmapHeight);
++            drawable.draw(new android.graphics.Canvas(swBitmap));
++            drawable.setBounds(bounds);
++            return swBitmap;
++        }
+         final RenderNode node = RenderNode.create("TransitionUtils", hostView);
+         node.setLeftTopRightBottom(0, 0, width, height);
+         node.setClipToBounds(false);
+@@ -179,6 +193,14 @@ public class TransitionUtils {
+             matrix.postTranslate(-bounds.left, -bounds.top);
+             matrix.postScale(scale, scale);
+ 
++            if (!ThreadedRenderer.isAvailable()) {
++                // Slate OS, software rendering (see createDrawableBitmap)
++                bitmap = Bitmap.createBitmap(bitmapWidth, bitmapHeight,
++                        Bitmap.Config.ARGB_8888);
++                final android.graphics.Canvas swCanvas = new android.graphics.Canvas(bitmap);
++                swCanvas.concat(matrix);
++                view.draw(swCanvas);
++            } else {
+             final RenderNode node = RenderNode.create("TransitionUtils", view);
+             node.setLeftTopRightBottom(0, 0, bitmapWidth, bitmapHeight);
+             node.setClipToBounds(false);
+@@ -187,6 +209,7 @@ public class TransitionUtils {
+             view.draw(canvas);
+             node.end(canvas);
+             bitmap = ThreadedRenderer.createHardwareBitmap(node, bitmapWidth, bitmapHeight);
++            }
+         }
+         if (addToOverlay) {
+             sceneRoot.getOverlay().remove(view);
+diff --git a/core/jni/android/graphics/Bitmap.cpp b/core/jni/android/graphics/Bitmap.cpp
+index 108fdbce..f525c23e 100755
+--- a/core/jni/android/graphics/Bitmap.cpp
++++ b/core/jni/android/graphics/Bitmap.cpp
+@@ -27,6 +27,8 @@
+ #include <hwui/Paint.h>
+ #include <hwui/Bitmap.h>
+ #include <renderthread/RenderProxy.h>
++#include <ui/GraphicBuffer.h>
++#include <ui/PixelFormat.h>
+ 
+ #include "core_jni_helpers.h"
+ 
+@@ -791,7 +793,8 @@ static jobject Bitmap_copy(JNIEnv* env, jobject, jlong srcHandle,
+                            jint dstConfigHandle, jboolean isMutable) {
+     SkBitmap src;
+     reinterpret_cast<BitmapWrapper*>(srcHandle)->getSkBitmap(&src);
+-    if (dstConfigHandle == GraphicsJNI::hardwareLegacyBitmapConfig()) {
++    if (dstConfigHandle == GraphicsJNI::hardwareLegacyBitmapConfig()
++            && !GraphicsJNI::softwareBitmapsOnly()) {
+         sk_sp<Bitmap> bitmap(Bitmap::allocateHardwareBitmap(src));
+         if (!bitmap.get()) {
+             return NULL;
+@@ -1515,6 +1518,39 @@ static jobject Bitmap_copyPreserveInternalConfig(JNIEnv* env, jobject, jlong bit
+ 
+ static jobject Bitmap_createHardwareBitmap(JNIEnv* env, jobject, jobject graphicBuffer) {
+     sp<GraphicBuffer> buffer(graphicBufferForJavaObject(env, graphicBuffer));
++    if (GraphicsJNI::softwareBitmapsOnly() && buffer.get()) {
++        // Slate OS, software rendering: the pixels of the buffer in an
++        // ordinary bitmap (see GraphicsJNI::softwareBitmapsOnly).
++        SkColorType ct;
++        SkAlphaType at = kPremul_SkAlphaType;
++        switch (buffer->getPixelFormat()) {
++            case PIXEL_FORMAT_RGBA_8888: ct = kRGBA_8888_SkColorType; break;
++            case PIXEL_FORMAT_RGBX_8888: ct = kRGBA_8888_SkColorType; at = kOpaque_SkAlphaType; break;
++            case PIXEL_FORMAT_BGRA_8888: ct = kBGRA_8888_SkColorType; break;
++            case PIXEL_FORMAT_RGB_565:   ct = kRGB_565_SkColorType; at = kOpaque_SkAlphaType; break;
++            default:
++                ALOGW("software bitmap from graphic buffer: format %d", buffer->getPixelFormat());
++                return NULL;
++        }
++        void* bits = NULL;
++        if (buffer->lock(GraphicBuffer::USAGE_SW_READ_OFTEN, &bits) != NO_ERROR || !bits) {
++            ALOGW("software bitmap from graphic buffer: cannot lock it");
++            return NULL;
++        }
++        SkImageInfo srcInfo = SkImageInfo::Make(buffer->getWidth(), buffer->getHeight(), ct, at);
++        SkPixmap src(srcInfo, bits, buffer->getStride() * SkColorTypeBytesPerPixel(ct));
++        SkBitmap dst;
++        HeapAllocator allocator;
++        dst.setInfo(srcInfo.makeColorType(kN32_SkColorType));
++        bool ok = dst.tryAllocPixels(&allocator) && dst.writePixels(src);
++        buffer->unlock();
++        if (!ok) {
++            ALOGW("software bitmap from graphic buffer: copy failed");
++            return NULL;
++        }
++        return createBitmap(env, allocator.getStorageObjAndReset(),
++                getPremulBitmapCreateFlags(false));
++    }
+     sk_sp<Bitmap> bitmap = Bitmap::createFrom(buffer);
+     if (!bitmap.get()) {
+         ALOGW("failed to create hardware bitmap from graphic buffer");
+@@ -1525,6 +1561,34 @@ static jobject Bitmap_createHardwareBitmap(JNIEnv* env, jobject, jobject graphic
+ 
+ static jobject Bitmap_createGraphicBufferHandle(JNIEnv* env, jobject, jlong bitmapPtr) {
+     LocalScopedBitmap bitmapHandle(bitmapPtr);
++    if (!bitmapHandle->isHardware() && GraphicsJNI::softwareBitmapsOnly()) {
++        // Slate OS, software rendering: there are no hardware bitmaps, so
++        // the buffer is made here -- a gralloc buffer with the pixels
++        // copied in (the window manager asks for one for its thumbnail
++        // transitions and task snapshots).
++        SkBitmap src;
++        bitmapHandle->getSkBitmap(&src);
++        sp<GraphicBuffer> out = new GraphicBuffer(src.width(), src.height(),
++                PIXEL_FORMAT_RGBA_8888,
++                GraphicBuffer::USAGE_SW_READ_OFTEN | GraphicBuffer::USAGE_SW_WRITE_OFTEN
++                        | GraphicBuffer::USAGE_HW_TEXTURE,
++                std::string("Bitmap_createGraphicBufferHandle"));
++        void* bits = NULL;
++        if (out->initCheck() != NO_ERROR
++                || out->lock(GraphicBuffer::USAGE_SW_WRITE_OFTEN, &bits) != NO_ERROR || !bits) {
++            doThrowRE(env, "Could not allocate a graphic buffer for a bitmap.");
++            return NULL;
++        }
++        SkImageInfo dstInfo = SkImageInfo::Make(src.width(), src.height(),
++                kRGBA_8888_SkColorType, kPremul_SkAlphaType, src.refColorSpace());
++        bool ok = src.readPixels(dstInfo, bits, out->getStride() * 4, 0, 0);
++        out->unlock();
++        if (!ok) {
++            doThrowRE(env, "Could not copy a bitmap into a graphic buffer.");
++            return NULL;
++        }
++        return createJavaGraphicBuffer(env, out);
++    }
+     LOG_ALWAYS_FATAL_IF(!bitmapHandle->isHardware(),
+             "Hardware config is only supported config in Bitmap_getGraphicBuffer");
+ 
+diff --git a/core/jni/android/graphics/Graphics.cpp b/core/jni/android/graphics/Graphics.cpp
+index 7c75ff42..0ecb205c 100644
+--- a/core/jni/android/graphics/Graphics.cpp
++++ b/core/jni/android/graphics/Graphics.cpp
+@@ -13,6 +13,7 @@
+ #include "SkRegion.h"
+ #include <android_runtime/AndroidRuntime.h>
+ #include <cutils/ashmem.h>
++#include <cutils/properties.h>
+ #include <hwui/Canvas.h>
+ 
+ #include <Caches.h>
+@@ -373,9 +374,22 @@ SkColorType GraphicsJNI::getNativeBitmapColorType(JNIEnv* env, jobject jconfig)
+     return legacyBitmapConfigToColorType(c);
+ }
+ 
++// Slate OS: with ro.slate.sw_render every window is drawn by Skia on the CPU
++// (ThreadedRenderer.isAvailable() is false), and a software canvas throws
++// on a hardware bitmap -- which image loaders ask for by default from API
++// 26 on.  So in that mode nothing is given a hardware bitmap: a request for
++// Config.HARDWARE is answered with an ordinary immutable ARGB_8888 one.
++bool GraphicsJNI::softwareBitmapsOnly() {
++    static int only = -1;
++    if (only < 0) {
++        only = property_get_bool("ro.slate.sw_render", false) ? 1 : 0;
++    }
++    return only == 1;
++}
++
+ bool GraphicsJNI::isHardwareConfig(JNIEnv* env, jobject jconfig) {
+     SkASSERT(env);
+-    if (NULL == jconfig) {
++    if (NULL == jconfig || softwareBitmapsOnly()) {
+         return false;
+     }
+     int c = env->GetIntField(jconfig, gBitmapConfig_nativeInstanceID);
+diff --git a/core/jni/android/graphics/GraphicsJNI.h b/core/jni/android/graphics/GraphicsJNI.h
+index 7f4b3842..2a1f9a41 100644
+--- a/core/jni/android/graphics/GraphicsJNI.h
++++ b/core/jni/android/graphics/GraphicsJNI.h
+@@ -84,6 +84,7 @@ public:
+     static SkColorType getNativeBitmapColorType(JNIEnv*, jobject jconfig);
+ 
+     static bool isHardwareConfig(JNIEnv* env, jobject jconfig);
++    static bool softwareBitmapsOnly();
+     static jint hardwareLegacyBitmapConfig();
+ 
+     static jobject createRegion(JNIEnv* env, SkRegion* region);
+diff --git a/packages/SystemUI/src/com/android/systemui/recents/views/RecentsTransitionHelper.java b/packages/SystemUI/src/com/android/systemui/recents/views/RecentsTransitionHelper.java
+index b2675d7a..9c847cf3 100644
+--- a/packages/SystemUI/src/com/android/systemui/recents/views/RecentsTransitionHelper.java
++++ b/packages/SystemUI/src/com/android/systemui/recents/views/RecentsTransitionHelper.java
+@@ -420,6 +420,22 @@ public class RecentsTransitionHelper {
+ 
+     public static GraphicBuffer drawViewIntoGraphicBuffer(int bufferWidth, int bufferHeight,
+             View view, float scale, int eraseColor) {
++        if (!ThreadedRenderer.isAvailable()) {
++            // Slate OS, software rendering: no render thread to draw a
++            // hardware bitmap with.  The same picture in an ordinary bitmap;
++            // createGraphicBufferHandle() copies it into a gralloc buffer.
++            Bitmap swBitmap = Bitmap.createBitmap(bufferWidth, bufferHeight,
++                    Bitmap.Config.ARGB_8888);
++            android.graphics.Canvas sc = new android.graphics.Canvas(swBitmap);
++            sc.scale(scale, scale);
++            if (eraseColor != 0) {
++                sc.drawColor(eraseColor);
++            }
++            if (view != null) {
++                view.draw(sc);
++            }
++            return swBitmap.createGraphicBufferHandle();
++        }
+         RenderNode node = RenderNode.create("RecentsTransition", null);
+         node.setLeftTopRightBottom(0, 0, bufferWidth, bufferHeight);
+         node.setClipToBounds(false);
+diff --git a/services/core/java/com/android/server/wm/TaskSnapshotController.java b/services/core/java/com/android/server/wm/TaskSnapshotController.java
+index a1868e6f..70d60048 100644
+--- a/services/core/java/com/android/server/wm/TaskSnapshotController.java
++++ b/services/core/java/com/android/server/wm/TaskSnapshotController.java
+@@ -287,6 +287,22 @@ class TaskSnapshotController {
+         final int width = mainWindow.getFrameLw().width();
+         final int height = mainWindow.getFrameLw().height();
+ 
++        if (!ThreadedRenderer.isAvailable()) {
++            // Slate OS, software rendering: no render thread to draw a
++            // hardware bitmap with.  The same picture in an ordinary bitmap;
++            // createGraphicBufferHandle() copies it into a gralloc buffer.
++            if (width <= 0 || height <= 0) {
++                return null;
++            }
++            final Bitmap swBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
++            final android.graphics.Canvas sc = new android.graphics.Canvas(swBitmap);
++            sc.drawColor(color);
++            decorPainter.setInsets(mainWindow.mContentInsets, mainWindow.mStableInsets);
++            decorPainter.drawDecors(sc, null /* statusBarExcludeFrame */);
++            return new TaskSnapshot(swBitmap.createGraphicBufferHandle(),
++                    topChild.getConfiguration().orientation, mainWindow.mStableInsets,
++                    ActivityManager.isLowRamDeviceStatic() /* reduced */, 1.0f /* scale */);
++        }
+         final RenderNode node = RenderNode.create("TaskSnapshotController", null);
+         node.setLeftTopRightBottom(0, 0, width, height);
+         node.setClipToBounds(false);

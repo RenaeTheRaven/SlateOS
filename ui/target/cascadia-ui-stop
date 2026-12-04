@@ -1,0 +1,22 @@
+#!/bin/sh
+# cascadia-ui-stop -- end Cascadia UI and give the console and the keyboard
+# back, whatever state it is in (for ssh; on the glass: Home three times).
+PIDF=/run/cascadia-ui.pid
+BIN=${CASCADIA_UI_BIN:-/usr/local/bin/cascadia-ui}
+# every one there is, not only the pidfile's
+pid=$(echo $(cat "$PIDF" 2>/dev/null) $(pidof cascadia-ui) | tr ' ' '\n' | sort -u | tr '\n' ' ')
+pid=${pid% }
+if [ -n "$pid" ]; then
+    kill -TERM $pid 2>/dev/null
+    n=0
+    while pidof cascadia-ui >/dev/null 2>&1 && [ $n -lt 30 ]; do sleep 0.1; n=$((n + 1)); done
+    pidof cascadia-ui >/dev/null 2>&1 && { echo "not ending: SIGKILL"; kill -KILL $(pidof cascadia-ui); }
+fi
+# the session script restores both; do it here too in case it was killed itself
+sleep 0.5
+"$BIN" --restore-console 2>/dev/null
+if ! pidof fbkeyboard >/dev/null 2>&1 && [ -s /run/fbkeyboard.args ]; then
+    setsid fbkeyboard $(cat /run/fbkeyboard.args) >/tmp/fbkeyboard.log 2>&1 </dev/null &
+fi
+rm -f "$PIDF"
+echo "cascadia-ui stopped; console and keyboard back"

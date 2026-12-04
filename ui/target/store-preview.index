@@ -1,0 +1,78 @@
+# Slate Store -- the preview catalog, shipped with the image.
+#
+# What the Store shows until a repository is configured
+# (/etc/slate/store.conf: repo=https://...).  These are the apps of the
+# approved design: preview=yes, so they are shown but cannot be installed.
+# A repository's index.txt has the same format, with url= and sha256= for
+# each package.
+
+[aura-tools]
+name=AURA Tools
+category=Productivity
+summary=Extend your assistant with new skills
+description=New skills for AURA, Slate OS's assistant: timers, notes by voice, and more.
+version=0.1.0
+size=4200000
+icon=sparkles
+color=#6a3fe0
+arch=armv7
+boards=k93,p105
+min_ram_mb=128
+featured=yes
+preview=yes
+
+[nexora]
+name=Nexora
+category=Entertainment
+summary=Media
+description=Your personal media hub. Stream, organise and watch your movies, shows and anime.
+version=1.4.2
+size=28600000
+icon=circle-play
+color=#c2185b
+arch=armv7
+boards=k93,p105
+min_ram_mb=256
+preview=yes
+
+[gamehub]
+name=GameHub
+category=Games
+summary=Games
+description=Your games in one place, with touch controls made for the iPad.
+version=0.9.0
+size=12400000
+icon=gamepad-2
+color=#3d4fb8
+arch=armv7
+boards=k93,p105
+min_ram_mb=192
+preview=yes
+
+[drawslate]
+name=DrawSlate
+category=Creative
+summary=Creative
+description=Sketch and paint with your finger, layers included.
+version=0.5.1
+size=6800000
+icon=brush
+color=#a8438f
+arch=armv7
+boards=k93,p105
+min_ram_mb=128
+preview=yes
+
+[filesync]
+name=FileSync
+category=Utilities
+summary=Utility
+description=Keep a folder in step with your computer over Wi-Fi.
+version=0.3.0
+size=2100000
+icon=cloud
+color=#2f86e0
+arch=armv7
+boards=k93,p105
+min_ram_mb=64
+preview=yes

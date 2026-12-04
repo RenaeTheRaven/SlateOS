@@ -1,0 +1,9 @@
+# Results taken by hand on the iPad rather than by apptest.sh: the same
+# columns as apptest/results.tsv, read by matrix.py after it.  Each row
+# is from commands recorded in ANDROID_DEVELOPMENT.md (the dated log) and
+# evidence under /mnt/development/SlateAndroid/ipad-runs/.
+date	target	package	label	version	gles	install	install_s	launch	alive	crashes	focus	pss_kb	shot
+2026-12-03	ipad	com.shatteredpixel.shatteredpixeldungeon	Shattered Pixel Dungeon	4.0.3	0x20000	Success	-	started	yes	0	com.shatteredpixel.shatteredpixeldungeon/.android.AndroidLauncher	43127	ipad-runs/20261203-gpu/spd-gpu.png
+2026-12-03	ipad	com.ea.game.pvzfree_row	Plants vs. Zombies	3.19.0	-	Success	-	crashed	no	1	-	-	ipad-runs/20261203-apps/pvz-launch.txt
+2026-12-03	ipad	com.kiloo.subwaysurf	Subway Surfers	3.72.10	0x20000	Success	-	started	yes	0	com.kiloo.subwaysurf/com.sybogames.chili.multidex.ChiliMultidexSupportActivity	276785	ipad-runs/20261203-apps/subwaysurf-loading-gpu.png
+2026-12-03	ipad	com.google.android.youtube	YouTube	20.26.40	-	Success	-	started	yes	0	-	102398	ipad-runs/20261203-apps/youtube-official-launch-ipad.png

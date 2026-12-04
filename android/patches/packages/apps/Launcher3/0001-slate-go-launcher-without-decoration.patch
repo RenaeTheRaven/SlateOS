@@ -1,0 +1,52 @@
+diff --git a/go/src_flags/com/android/launcher3/config/FeatureFlags.java b/go/src_flags/com/android/launcher3/config/FeatureFlags.java
+index b11bb7c..b4af42d 100644
+--- a/go/src_flags/com/android/launcher3/config/FeatureFlags.java
++++ b/go/src_flags/com/android/launcher3/config/FeatureFlags.java
+@@ -26,4 +26,20 @@ public final class FeatureFlags extends BaseFlags {
+     // Features to control Launcher3Go behavior
+     public static final boolean GO_DISABLE_WIDGETS = true;
+     public static final boolean LAUNCHER3_SPRING_ICONS = false;
++
++    // Slate: drawn on the CPU, so nothing that is only decoration.
++    // No search box on the first screen (there is nothing behind it), no
++    // spring physics in the list of applications, no shadow generated
++    // under each icon, and a plain colour behind the list of
++    // applications: its full-screen gradient cost 131 ms of Skia per frame
++    // on the iPad while the list is pulled up.
++    public static final boolean LAUNCHER3_GRADIENT_ALL_APPS = false;
++    public static final boolean QSB_ON_FIRST_SCREEN = false;
++    public static final boolean LAUNCHER3_PHYSICS = false;
++    public static final boolean ADAPTIVE_ICON_SHADOW = false;
++    // LEGACY_ICON_TREATMENT stays as upstream has it (true): false makes
++    // FixedScaleDrawable unreferenced from code, ProGuard removes it, and
++    // adaptive_icon_drawable_wrapper.xml -- inflated for every application
++    // that targets API 26 -- names it: the launcher then dies at the first
++    // such application installed (the iPad, 2026-12-03).
+ }
+diff --git a/proguard.flags b/proguard.flags
+index 51abcca..1e107bd 100644
+--- a/proguard.flags
++++ b/proguard.flags
+@@ -102,3 +102,9 @@
+ -keep interface com.android.launcher3.model.nano.LauncherDumpProto.** {
+   *;
+ }
++
++# Slate: named by res/drawable-v26/adaptive_icon_drawable_wrapper.xml, which
++# is inflated whatever the feature flags say
++-keep class com.android.launcher3.graphics.FixedScaleDrawable {
++  *;
++}
+diff --git a/src/com/android/launcher3/provider/ImportDataTask.java b/src/com/android/launcher3/provider/ImportDataTask.java
+index b83d3c0..1e611db 100644
+--- a/src/com/android/launcher3/provider/ImportDataTask.java
++++ b/src/com/android/launcher3/provider/ImportDataTask.java
+@@ -132,7 +132,7 @@ public class ImportDataTask {
+         String profileId = Long.toString(UserManagerCompat.getInstance(mContext)
+                 .getSerialNumberForUser(Process.myUserHandle()));
+ 
+-        boolean createEmptyRowOnFirstScreen;
++        boolean createEmptyRowOnFirstScreen = false;
+         if (FeatureFlags.QSB_ON_FIRST_SCREEN) {
+             try (Cursor c = mContext.getContentResolver().query(mOtherFavoritesUri, null,
+                     // get items on the first row of the first screen

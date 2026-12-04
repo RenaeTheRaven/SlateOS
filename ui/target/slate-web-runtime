@@ -1,0 +1,86 @@
+#!/bin/sh
+# slate-web-runtime -- the web runtime in the iPad's RAM (docs/WEB.md).
+#
+#   slate-web-runtime install FILE   check FILE against the image's hash, keep it, mount it
+#   slate-web-runtime fetch [URL]    download it over the iPad's own network (url= in
+#                                    /etc/slate/web/runtime.conf), then install
+#   slate-web-runtime status         mounted or not, and its size in RAM
+#   slate-web-runtime remove         unmount it and give its RAM back
+#
+# The runtime (WebKitGTK, Xorg, GStreamer, slate-web: ui/apps/web/web-runtime.sh)
+# is one read-only SquashFS image, about 71 MB, kept in RAM at
+# /var/lib/slate-web/runtime.sqfs and mounted at /opt/slate-web.  Web apps
+# run from there and nothing else: no network file system, nothing from
+# the build machine once it is here.
+#
+# Only an image whose SHA-256 is the one built into Slate OS
+# (/etc/slate/web/runtime.sha256, root's) is taken, wherever it came from.
+# Root only: the UI and the build machine (over ssh) call it.
+set -u
+DIR=/var/lib/slate-web
+IMG=$DIR/runtime.sqfs
+MNT=/opt/slate-web
+PIN=/etc/slate/web/runtime.sha256
+say() { echo "slate-web-runtime: $*"; }
+die() { say "$*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "root only"
+
+want() { [ -s "$PIN" ] || die "no $PIN: this Slate OS was built without a web runtime"; awk '{print $1; exit}' "$PIN"; }
+mounted() { awk -v m="$MNT" '$2 == m { f = 1 } END { exit !f }' /proc/mounts; }
+
+mount_it() {
+    mkdir -p "$MNT"
+    mounted && return 0
+    # once more after a second: a loop device another mount is taking
+    mount -t squashfs -o ro,loop,nodev "$IMG" "$MNT" 2>/dev/null ||
+        { sleep 1; mount -t squashfs -o ro,loop,nodev "$IMG" "$MNT"; } || die "could not mount $IMG"
+    [ -x "$MNT/usr/local/bin/slate-web" ] || { umount "$MNT"; die "the image has no slate-web"; }
+}
+
+install_it() {
+    f=${1:?file}
+    [ -f "$f" ] || die "no $f"
+    w=$(want)
+    got=$(sha256sum "$f" | awk '{print $1}')
+    if [ "$got" != "$w" ]; then
+        rm -f "$f"
+        die "refused: $f is not the runtime this Slate OS was built for (sha256 $got, wants $w)"
+    fi
+    if mounted; then
+        [ "$(readlink -f "$f")" = "$IMG" ] && { say "already running"; return 0; }
+        pidof slate-web WebKitWebProcess Xorg >/dev/null 2>&1 && { rm -f "$f"; die "a web app is open: close it first"; }
+        umount "$MNT" || die "could not unmount the old one"
+    fi
+    mkdir -p "$DIR" && chmod 700 "$DIR"
+    [ "$(readlink -f "$f")" = "$IMG" ] || mv -f "$f" "$IMG" || die "could not keep it in $DIR"
+    chmod 600 "$IMG"
+    mount_it
+    say "ready: $(du -m "$IMG" | awk '{print $1}') MB in RAM, mounted at $MNT"
+}
+
+case "${1:-}" in
+install) install_it "${2:-}" ;;
+fetch)
+    url=${2:-$(sed -n 's/^url=//p' /etc/slate/web/runtime.conf 2>/dev/null | head -n 1)}
+    [ -n "$url" ] || die "no URL (url= in /etc/slate/web/runtime.conf)"
+    case "$url" in https://*|http://*) ;; *) die "not a web address: $url" ;; esac
+    want >/dev/null
+    mkdir -p "$DIR" && chmod 700 "$DIR"
+    # plain http is fine for the bytes: the hash decides, not the transport
+    say "downloading $url"
+    wget -q -O "$DIR/download.sqfs" "$url" || { rm -f "$DIR/download.sqfs"; die "download failed"; }
+    install_it "$DIR/download.sqfs"
+    ;;
+status)
+    if mounted; then say "ready: $(du -m "$IMG" | awk '{print $1}') MB in RAM, mounted at $MNT"
+    elif [ -s "$PIN" ]; then say "not here (wants sha256 $(want))"; exit 3
+    else say "this Slate OS has no web runtime"; exit 3; fi
+    ;;
+remove)
+    pidof slate-web WebKitWebProcess Xorg >/dev/null 2>&1 && die "a web app is open: close it first"
+    mounted && { umount "$MNT" || die "could not unmount"; }
+    rm -f "$IMG"
+    say "removed"
+    ;;
+*) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
