@@ -1592,3 +1592,53 @@ Installed through iOS (IOS_MODIFICATIONS.md rows 14-17), started with
 - **Not yet seen with this installation**: a start with the cable out
   (the owner's tap, then Home), which is what selects the flash without
   help; battery use, sleep and wake with the cable out.
+
+### 2026-12-04, 14:00-14:30: battery, sleep and wake with the cable out
+
+The owner pulled the cable with NewPipe playing 480p from the flash,
+pressed Power after about a quarter of an hour, Power again a quarter of
+an hour later, and plugged in.  Their report: dark on Power, back on
+Power, touch working.  The tablet's own record
+(`ipad-runs/20261204-alpha/battery-sleep-wake-summary.txt`, the gauge
+read once a minute):
+
+| phase | average | power | a full charge would last |
+|---|---|---|---|
+| NewPipe 480p, screen on | 708 mA | 2.9 W | about 9 h |
+| screen on, nothing playing | 466 mA | 1.9 W | about 14 h |
+| asleep (backlight 0) | 410 mA | 1.7 W | about 16 h |
+
+- 100% to 97% in 30 minutes; 30.5-31.7 C.
+- Android's event log has the sleep (screen off 04:13:10 UTC) and the
+  wake (04:28:24), 15 minutes apart.  After it: Wi-Fi answers, the bus
+  counters are where they were, no new crash.
+- **Sleep saves little**: there is no suspend, so only the backlight and
+  the drawing stop.  A tablet left asleep is empty in under a day.  That
+  is a limitation to state, not a fault found today.
+- Charging from the computer's port after the test: +509 to +528 mA,
+  status Charging, Android says USB powered.
+- Not run: a full discharge, a full charge, a wall charger.
+
+### 2026-12-04, 14:30-14:46: a start with the cable out, on the new image
+
+- The owner restarted into iOS, pulled the cable and applied the
+  jailbreak.  **Twice it did not go over to Slate OS in the time they
+  waited.**  Looked at from the computer on the third (nothing changed on
+  the iPad): the daemon was running and waiting for iOS to settle, with
+  the load average at 10 where it wants under 3; it fell to 3.7 over
+  three minutes.  The daemon writes nothing to its log until it acts, so
+  what happened on the first try cannot be said for certain: iOS
+  restarted at 14:35, by the jailbreak failing or by hand.  INSTALL.md
+  said "about 40 s"; it now says what the wait is and that nothing shows
+  it.  A line in the log at the start of the wait would have settled it;
+  the daemon on the iPad was not touched today.
+- Cable out at 14:40.  The start, from the tablet's record read after the
+  cable went back (`ipad-runs/20261204-alpha/cold-start-no-cable.txt`):
+  "store: no computer on the cable", the flash mapped at 10.7 s, Android's
+  boot completed 44 s after its init and **55 s after the kernel**, 85 MiB
+  of the image read, no entry in the crash log, the bus's one late buffer
+  realigned, Wi-Fi up.
+- The owner: video smooth at 360p and 480p; a 720p60 stream at about 12
+  frames a second (their estimate).  That is the software decoder's
+  ceiling, as in VIDEO_ACCELERATION.md.
+- Alpha 0.1: ALPHA_0.1.md, milestone `ipad-alpha-0.1-20261204`.

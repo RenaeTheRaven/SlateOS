@@ -127,7 +127,13 @@ removed.
 
 1. Switch the iPad on (iOS starts).
 2. Open **Carbon**, tap **Jailbreak**.
-3. About 40 s later the screen goes dark.  **Press Home once.**
+3. Wait, and leave the iPad alone.  The hand-over waits until iOS has
+   finished its start-up work, and only then does the screen go dark:
+   about a minute as a rule (55-195 s measured), **several minutes when
+   iOS is busy** after a restart, and it gives up after 8.  Nothing on the
+   screen says it is waiting.  Don't tap Jailbreak again and don't
+   restart: a restart starts the wait over.
+   When the screen is dark, **press Home once.**
 4. Slate OS: Android's launcher about 70 s after the Home press.
 
 To stay in iOS instead: don't tap Jailbreak, or see RECOVERY.md section 2.

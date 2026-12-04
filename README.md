@@ -13,8 +13,8 @@ mainline-Linux port for Apple's A5, and comes in two editions:
 | **Linux edition** | Slate OS's own shell for the Linux framebuffer (LVGL, C): Start screen, Settings, Store, applications | [`ui/`](ui/README.md) |
 
 > **Status: pre-release.** Everything here was developed and tested on
-> **one** iPad 2 Wi-Fi (iPad2,1, K93AP) with iOS 9.3.5. Alpha 0.1 of the
-> Android edition is being stabilised. It is a research project: expect
+> **one** iPad 2 Wi-Fi (iPad2,1, K93AP) with iOS 9.3.5. The Android
+> edition is at [Alpha 0.1](ALPHA_0.1.md). It is a research project: expect
 > rough edges, read [RECOVERY.md](RECOVERY.md) before you start, and do
 > not use it for accounts or data that matter.
 
@@ -65,14 +65,16 @@ All measured on the tablet; the development log
 ([ANDROID_DEVELOPMENT.md](ANDROID_DEVELOPMENT.md)) has the dates and the
 detail.
 
-- **Android boots to the launcher** about 45 s after the kernel starts.
+- **Android boots to the launcher** 45 to 55 s after the kernel starts.
 - **Starts without a computer**: the system image is read from the iPad's
   own flash, from files that iOS itself put there.
 - **Real Android applications**, installed from their own sources: F-Droid,
   NewPipe, VLC, Aurora Store, Shattered Pixel Dungeon
   ([APP_COMPATIBILITY.md](APP_COMPATIBILITY.md)).
 - **YouTube in NewPipe** at 360p for 30 minutes at 30 frames a second with
-  no audio gap; 480p is selectable.
+  no audio gap; 480p at 30 frames a second too. 720p60 is not usable.
+- **On the battery**: about 9 hours of 480p video from a full charge,
+  by the gauge over half an hour; sleep and wake with the Power button.
 - **H.264 in software**: 480p at 30 frames a second with none dropped;
   720p at about half its frame rate; 1080p not usable
   ([VIDEO_ACCELERATION.md](VIDEO_ACCELERATION.md)).
@@ -100,7 +102,8 @@ detail.
 - **Video is decoded on the CPU**: 480p is the practical ceiling.
 - **Graphics**: applications' ordinary windows are drawn on the CPU; no
   OpenGL ES 3, no Vulkan.
-- **No suspend**: sleep turns the backlight off and stops drawing.
+- **No suspend**: sleep turns the backlight off and stops drawing, and
+  saves little: asleep, a full battery lasts about 16 hours.
 - **468 MB of RAM**: one large application at a time.
 - **No camera, Bluetooth, sensors or rotation** in Android yet.
 
@@ -127,6 +130,7 @@ repository, the tree cannot be completed from here: open an issue.
 
 | | |
 |---|---|
+| [ALPHA_0.1.md](ALPHA_0.1.md) | the release: what was verified for it, and what was not |
 | [BUILD_INSTRUCTIONS.md](BUILD_INSTRUCTIONS.md) | the AOSP image, the kernel and boot bundle, the GPU driver, the store; the emulator |
 | [INSTALL.md](INSTALL.md) | running it on the cable, and installing it to start on its own |
 | [RECOVERY.md](RECOVERY.md) | the way back from every step, up to restoring iOS |
