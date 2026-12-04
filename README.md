@@ -98,7 +98,11 @@ detail.
 - **A start can fail.** The loader that hands over from iOS crashed iOS
   twice in about 18 runs; iOS restarts by itself and the start has to be
   made again ten minutes later. Four of the release's five test starts
-  with the cable out worked.
+  with the cable out worked. Once it refused to hand over at all until
+  iOS was restarted ([ALPHA_0.1.md](ALPHA_0.1.md) section 4a).
+- **Nothing is drawn while it starts.** After the Home press the screen
+  stays black for roughly half a minute, until Android's boot animation.
+  That is normal; a boot splash is planned for Alpha 0.2.
 - **Security**: Android 8.1 at the December 2017 patch level with a 2017
   WebView, SELinux permissive, no verified boot, no encryption.
 - **No Google applications or services**, no Widevine, not a certified

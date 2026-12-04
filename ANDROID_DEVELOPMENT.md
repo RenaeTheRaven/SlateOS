@@ -1713,3 +1713,49 @@ guard's interval.
   on 2026-12-02), and the build ID and debug-link checksum that follow;
   101 relative links in the published documents resolve; the final audit
   of the publication's whole history found nothing private.
+
+### 2026-12-04, evening: after the release -- a start lost to the instructions; a loader refusal; the boot splash for Alpha 0.2
+
+**A start lost (16:44).**  The hand-over ran and the loader did not
+crash; within 45 s the tablet was restarted with Power + Home, and iOS
+came back.  The cause is the instructions: they promised "white text on
+black" after the Home press, and RECOVERY.md said to restart after 30 s
+of darkness.  This release's kernel is quiet, and fbcon shows no logo on
+a quiet boot (`fbcon.c`: `console_loglevel <= CONSOLE_LOGLEVEL_QUIET`
+sets `FBCON_LOGO_DONTSHOW`), so **nothing at all is drawn between the
+Home press and Android's boot animation**.  INSTALL.md and RECOVERY.md
+are corrected (on `main`; the tag is as it was).
+
+**Known issue: "failed to get kernel_base".**  In the iOS session that
+followed (jailbroken again at 16:46, the hand-over's guard having kept
+iOS), `ios-standalone.sh start` from the computer ran the loader twice,
+at 17:02 and 17:04.  Both times it printed "failed to get kernel_base"
+and exited; iOS went on.  It is the first time the message is in its
+log.  Not investigated: the loader is Cascadia's, and how it finds the
+kernel is not something this project looks into.  After a restart of
+iOS and a new jailbreak the usual route is open again.  Recorded in
+ALPHA_0.1.md (4a), INSTALL.md and RECOVERY.md.
+
+**What a boot splash could cover (for Alpha 0.2; nothing built yet).**
+The start, by who could draw:
+
+| phase | length | what is on the screen now | what could be |
+|---|---|---|---|
+| iOS, waiting for the hand-over | 1-8 min | iOS, nothing of Slate OS's | nothing from Slate OS's side; an iOS-side notice would be a separate program on iOS |
+| Home press to the kernel's start (the loader and iBEC read a 38 MB kernel) | not measured; about 10-15 s by subtraction | black | **nothing without changing the boot loader, which this project does not do.**  It can be shortened (30 MB of the kernel file is the root filesystem) and it has to be measured |
+| kernel start to 0.46 s | 0.5 s | black | -- (no framebuffer driver yet) |
+| 0.46 s (the framebuffer console) to stage 2 at 2.6 s | 2 s | black: no text (quiet) and no logo (fbcon drops it on a quiet boot) | **a Slate OS mark as the kernel's logo**: `CONFIG_LOGO` is on already; needs the mark as a 224-colour image and a one-line change so that a quiet boot keeps the logo.  Static |
+| stage 2 (2.6 s) to Android's boot animation | about 10-15 s | black; the launcher unbinds the text console at 4.3 s | **`slate-splash`**, which exists: the Linux edition's splash (`ui/tools/slate-splash.c`, 299 lines, straight on the framebuffer, a bar that follows `PERCENT ID` written to `/run/slate-splash`).  Stage 2 starts it only when the Linux shell is installed; the Android bundle leaves both out |
+| Android's boot animation to the launcher | about 35 s | AOSP's animation | as now, or Slate OS's own animation (cosmetic) |
+
+So the proposal for 0.2: the splash program in the Android bundle,
+started by stage 2, with the launcher reporting its real steps (looking
+for a store, reading the tablet's flash -- 6 s of it --, mounting the
+images, starting Android) and ending it when Android's composer takes the
+screen; before it, the kernel's logo.  What stays black is the loader's
+part before the kernel, which only the instructions can cover.
+
+To find out on the iPad before building anything: how long the loader's
+part is (the Home press against the kernel's first timestamp), and
+whether the backlight is on in it.  Open: which mark -- the stand-in the
+build draws, or the owner's artwork, whose licence is not settled.

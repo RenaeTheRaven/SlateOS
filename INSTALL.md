@@ -42,8 +42,13 @@ models are untested.  RECOVERY.md is the way back from every step here.
 3. The iPad's screen goes dark after about a minute.  **Press Home
    once.**  (The loader leaves the iPad asleep; nothing shows that it is
    time.  The script says when.)
-4. Kernel text, then Android's boot animation, then the launcher: about
-   40 s after the kernel, 96 s the first time a new system image starts.
+4. **The screen stays black after the Home press** until Android's boot
+   animation: the kernel starts without text on the screen in this
+   release.  Roughly half a minute (the loader reads a 38 MB kernel, and
+   Android's own start begins 12 s after the kernel's; the whole of it
+   was not timed).  Then the launcher: about 40 s after the kernel, 96 s
+   the first time a new system image starts.  **Do not restart the iPad
+   in that time**; give it two minutes before deciding that it hangs.
 5. `adb connect 10.55.0.2:5555`; applications as in BUILD_INSTRUCTIONS.md
    section 6 (F-Droid; Aurora Store for Google Play's free applications).
 
@@ -138,12 +143,17 @@ removed.
    first**.  iOS's own auto-lock looks similar (it dims, then goes off)
    and is not the signal.  The rule that covers both: whenever the screen
    is black, **press Home once.**  The lock screen means it was
-   auto-lock: unlock and go on waiting.  White text on black, then
-   Android's animation, means the hand-over.
-4. Slate OS: Android's launcher about 70 s after the Home press.
+   auto-lock: unlock and go on waiting.  A screen that **stays black**
+   after the press means the hand-over: Slate OS is starting.
+4. **Leave it alone.**  Nothing is drawn until Android's boot animation,
+   roughly half a minute after the Home press (this release's kernel
+   starts without text; a boot splash is planned for Alpha 0.2).  The
+   launcher is there about 70 s after the press.  Holding Power + Home in
+   that time restarts into iOS and the start is lost; give it two minutes
+   before deciding that it hangs.
 
-**When a start fails.**  Two things can go wrong before Slate OS runs,
-and iOS comes back from both by itself:
+**When a start fails.**  Three things can go wrong before Slate OS runs,
+and iOS is there after each:
 
 - *The jailbreak's exploit fails*: iOS restarts while Carbon is working.
   Tap Jailbreak again.
@@ -154,6 +164,13 @@ and iOS comes back from both by itself:
   tapped straight away does nothing, however long you wait.  **Wait
   until 10 minutes have passed since the first tap, restart iOS, and tap
   Jailbreak again.**
+- *The loader gives up without handing over* (the screen never goes
+  black; its log `/var/log/cascadia-linux.log` on iOS says "failed to get
+  kernel_base").  Seen in one iOS session, on both tries made in it: a
+  session that had been jailbroken after the guard had kept iOS.  iOS
+  goes on running.  Not investigated; **restart iOS and tap Jailbreak
+  again**, which has started Slate OS every time the loader did not
+  crash.
 
 To stay in iOS instead: don't tap Jailbreak, or see RECOVERY.md section 2.
 

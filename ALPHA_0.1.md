@@ -165,6 +165,27 @@ USB host, the hardware video decoder.
 **One unexplained event**: on 2026-12-03 the tablet fell back to iOS a
 minute into a large game's start during a memory test.  Not seen since.
 
+## 4a. Found after the release (2026-12-04, the same evening)
+
+The tag `v0.1.0-alpha` is as it was; these are corrections and known
+issues recorded since.
+
+- **The instructions said the wrong thing about the screen.**  After the
+  Home press nothing is drawn until Android's boot animation, roughly
+  half a minute: this release's kernel starts without text.  The tag's
+  INSTALL.md says "white text on black", and its RECOVERY.md says to
+  restart after 30 s of darkness; both are corrected on `main`.  A start
+  was lost to this: the tablet was restarted, as instructed, while it
+  was starting.
+- **Known issue: the loader can refuse to hand over**, printing "failed
+  to get kernel_base" and leaving iOS running.  Seen on both tries made
+  in one iOS session (one that had been jailbroken again after the
+  hand-over's guard had kept iOS); not seen in any other.  Not
+  investigated.  The way out is the usual one: restart iOS, tap
+  Jailbreak.
+- Planned for Alpha 0.2: something on the screen from as early in the
+  start as possible (ROADMAP.md).
+
 ## 5. Not verified
 
 - A full battery discharge, a charge from empty, a wall charger.

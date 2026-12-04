@@ -18,11 +18,15 @@ was last tested on the iPad, not promises.
 | Battery use, charging, sleep and wake with the cable out | measured over 30 minutes (2026-12-04): video at 480p about 9 h from a full charge, idle about 14 h, asleep about 16 h; sleep and wake with the Power button work; charging from a computer's port works. A full discharge and a wall charger: not run |
 | Services a Wi-Fi-only tablet does not need | removed or stopped where nothing depends on them (verified on the tablet); telephony's packages stay, because applications ask them questions |
 
-### Open, with a way forward
+### Alpha 0.2 (planned)
 
-- **The loader's crash at the hand-over** (twice in about 18 runs): the
-  loader is Project Cascadia's; a retry that needs no second tap would
-  have to live in the hand-over daemon, with its guards kept.
+| item | state |
+|---|---|
+| Something on the screen from as early in the start as possible, so that a normal start can be told from a hang | investigated (ANDROID_DEVELOPMENT.md, 2026-12-04 evening); nothing built.  Today nothing is drawn between the Home press and Android's boot animation, roughly half a minute.  Plan: the Linux edition's splash program in the Android bundle from stage 2 (2.6 s after the kernel starts) with the launcher's real steps as its progress, and a Slate OS mark as the kernel's logo before it (0.5 s).  The loader's part before the kernel (about 10-15 s, to be measured) cannot be drawn on without changing the boot loader |
+| Known issue: the loader refuses to hand over, "failed to get kernel_base" | seen in one iOS session on 2026-12-04, twice; not investigated.  Restarting iOS and applying the jailbreak again is the way out |
+| The loader's crash at the hand-over (twice in about 18 runs) | the loader is Project Cascadia's; a retry that needs no second tap would have to live in the hand-over daemon, with its guards kept |
+
+### Open, with a way forward
 
 - **Bluetooth, cameras, sensors, rotation**: the kernel has the drivers;
   Android's HALs are not written.
