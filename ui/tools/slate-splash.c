@@ -16,6 +16,14 @@
  * the UI fades Start in.  Without a UI (no touchscreen, CASCADIA_UI off)
  * it ends on SIGTERM or after 2 minutes, and gives the console back.
  *
+ * The Android edition's variant (-DSLATE_SPLASH_PLAIN, android/splash): the
+ * wordmark alone on black, the bar and the step, nothing else.  It is
+ * started by stage 1, the first thing after /dev is there, and draws its
+ * first frame at once and in full, before any timer is needed.  The
+ * launcher (android/target/slate-android) writes the steps it reaches and
+ * ends it with "hold" in /run/slate-splash.done: the picture is left as it
+ * is, for Android's composer to draw over, and nothing is cleared.
+ *
  * Shutdown: stage 2's way down starts it before it stops everything; it
  * ignores SIGTERM, keeps the screen its own (the UI gives the console back
  * as it ends), and is ended by the SIGKILL that comes after.
@@ -104,6 +112,7 @@ static void bar(int x, int y, int w, double f, double k)
         }
 }
 
+#ifndef SLATE_SPLASH_PLAIN
 /* AURA's ring, anti-aliased, at opacity k */
 static void ring(int cx, int cy, double r, double t, double k)
 {
@@ -117,6 +126,7 @@ static void ring(int cx, int cy, double r, double t, double k)
             px(x, y, (unsigned)((180 - 60 * g) * a * k), (unsigned)((140 - 80 * g) * a * k), (unsigned)(255 * a * k));
         }
 }
+#endif
 
 static int open_fb(void)
 {
@@ -160,6 +170,30 @@ static bool volume_up_held(void)
 }
 
 /* the layout */
+#ifdef SLATE_SPLASH_PLAIN
+static int mark_x, mark_y, bar_x, bar_y, bar_w = 320, text_y;
+
+static void layout(void)
+{
+    mark_x = (W - sp_wordmark.w) / 2;
+    mark_y = H / 2 - sp_wordmark.h - 30;
+    bar_x = (W - bar_w) / 2;
+    bar_y = H / 2 + 40;
+    text_y = bar_y + 24;
+}
+
+static void draw_mark(double k)
+{
+    draw(&sp_wordmark, mark_x, mark_y, k, false, 0xffffff);
+}
+
+/* one line in the kernel's log, with its clock: what the timings are read from */
+static void kmsg(const char *m)
+{
+    int fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    if (fd >= 0) { if (write(fd, m, strlen(m)) < 0) { /* nothing to do about it */ } close(fd); }
+}
+#else
 #define LOGO_Y 250
 static int logo_x, mark_x, mark_y, bar_x, bar_y = 560, bar_w = 280, text_y = 584;
 
@@ -176,6 +210,7 @@ static void draw_mark(double k)
     draw(&sp_logo, logo_x, LOGO_Y, k, true, 0);
     draw(&sp_wordmark, mark_x, mark_y, k, false, 0xf4f1ff);
 }
+#endif
 
 static void draw_status(const sp_img_t *t, double k)
 {
@@ -212,6 +247,8 @@ static int shutdown_screen(const char *what)
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "--check-diag")) return volume_up_held() ? 0 : 1;
+    /* the console's text back on the screen (after a splash that was held) */
+    if (argc > 1 && !strcmp(argv[1], "--console")) { graphics(false); return tty >= 0 ? 0 : 1; }
     if (open_fb() != 0) { fprintf(stderr, "slate-splash: no 32 bpp /dev/fb0\n"); return 1; }
     layout();
     if (argc > 2 && !strcmp(argv[1], "--shutdown")) return shutdown_screen(argv[2]);
@@ -227,6 +264,54 @@ int main(int argc, char **argv)
     char id[32] = "start";
     const sp_img_t *st = text(id);
     bool handoff = false;
+#ifdef SLATE_SPLASH_PLAIN
+    /* everything at once, in full: this runs before the boot has a timer to
+     * fade with, and the first frame is what tells a start from a hang */
+    draw_mark(1);
+    bar(bar_x, bar_y, bar_w, 0, 1);
+    draw_status(st, 1);
+    kmsg("slate-splash: first frame\n");
+    bool hold = false;
+    while (!stop && now() - t0 < 300) {
+        if (now() - last_read > 0.05) {
+            last_read = now();
+            FILE *f = fopen(STATE, "r");
+            int p;
+            char nid[32];
+            if (f) {
+                if (fscanf(f, "%d %31s", &p, nid) == 2) {
+                    target = p < 0 ? 0 : p > 100 ? 1 : p / 100.0;
+                    if (strcmp(nid, id)) { snprintf(id, sizeof(id), "%s", nid); st = text(id); draw_status(st, 1); }
+                }
+                fclose(f);
+            }
+            f = fopen(DONE, "r");
+            if (f) {
+                char how[8] = "";
+                if (fscanf(f, "%7s", how) == 1 && !strcmp(how, "hold")) hold = true;
+                fclose(f);
+                handoff = true;
+                break;
+            }
+        }
+        /* the bar is where the boot is: it moves to a step when the step is
+         * reached, and nothing is drawn while nothing changes */
+        if (fabs(target - shown) > 0.002) {
+            shown += (target - shown) * 0.25;
+            bar(bar_x, bar_y, bar_w, shown, 1);
+        }
+        usleep(33000);
+    }
+    if (handoff && hold) {
+        /* Android's composer draws next: the picture stays until it does */
+        bar(bar_x, bar_y, bar_w, target, 1);
+        kmsg("slate-splash: held for Android\n");
+        return 0;
+    }
+    memset(fb, 0, (size_t)stride * H);
+    graphics(false);
+    return 0;
+#else
     while (!stop && now() - t0 < 120) {
         double t = now() - t0;
         /* the mark fades in over 0.8 s */
@@ -296,4 +381,5 @@ int main(int argc, char **argv)
     }
     /* the screen is black and still KD_GRAPHICS: the UI draws next */
     return 0;
+#endif
 }

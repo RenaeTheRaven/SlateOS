@@ -17,6 +17,8 @@
 # It writes nothing to the iPad's NAND: kDFU loads the kernel into RAM, the
 # iOS probe only reads.  Results: /mnt/development/SlateAndroid/ipad-runs/<time>/
 set -uo pipefail
+# the iPad 2 Wi-Fi among several iOS devices on USB (lib/usbmux.py)
+export IOS_USB_PRODUCT="${IOS_USB_PRODUCT:-0x129f}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 A5="$REPO/devices/a5"
 STORE="${STORE:-/mnt/development/SlateAndroid/store}"

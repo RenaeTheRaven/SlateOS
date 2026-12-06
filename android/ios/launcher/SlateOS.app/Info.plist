@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>org.slateos.launcher</string>
+    <key>CFBundleExecutable</key>
+    <string>SlateOS</string>
+    <key>CFBundleName</key>
+    <string>Slate OS</string>
+    <key>CFBundleDisplayName</key>
+    <string>Slate OS</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleVersion</key>
+    <string>0.1</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1</string>
+    <key>CFBundleIconFiles</key>
+    <array>
+        <string>Icon-76.png</string>
+        <string>Icon-60@2x.png</string>
+    </array>
+    <key>UILaunchImageFile</key>
+    <string>Default</string>
+    <key>UIDeviceFamily</key>
+    <array>
+        <integer>1</integer>
+        <integer>2</integer>
+    </array>
+    <key>MinimumOSVersion</key>
+    <string>7.0</string>
+    <key>UIStatusBarHidden</key>
+    <true/>
+</dict>
+</plist>

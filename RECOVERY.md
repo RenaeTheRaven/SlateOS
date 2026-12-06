@@ -17,7 +17,7 @@ Commands are run on the computer, in the worktree, unless they start with
 | Android is running, the cable is in | `ssh -i ~/.ssh/cascadia root@10.55.0.2 'slate-android stop; reboot'` -- iOS is up 30-140 s later |
 | Android is running, no cable | hold **Power + Home for 10 s** until the Apple logo; iOS starts.  With `/data` in memory nothing is lost that would have been kept anyway; with `/data` on the computer the launcher repairs it at the next start (section 4) |
 | the screen goes black after the Jailbreak tap, then the Apple logo appears by itself and iOS is back | the loader crashed iOS (about one hand-over in seven here; iOS's panic report names `kloader`).  Nothing is lost.  Wait until 10 minutes after the tap (the hand-over's guard), restart iOS, tap Jailbreak again |
-| the screen stays dark after the hand-over | press **Home once** (the loader leaves the iPad asleep; that is normal).  **After the press the screen stays black for roughly half a minute, until Android's boot animation: that is the kernel starting without text, not a hang.**  Still black two minutes after the press: Power + Home for 10 s, and iOS starts |
+| the screen stays dark after the hand-over | press **Home once** (the loader leaves the iPad asleep; that is normal).  **After the press the screen stays black while the boot loader works, then shows "Slate OS" with a bar and the step the start has reached (Alpha 0.2; Alpha 0.1 stays black for roughly half a minute, until Android's boot animation).**  Still black two minutes after the press, or the bar on one step for two minutes: Power + Home for 10 s, and iOS starts; the step's name is worth writing down first.  "Android could not be started" under the bar: the launcher gave up, and its reason is in the kernel's log (`dmesg` over ssh on the cable) |
 | Jailbreak was tapped, iOS settled, and the screen never goes black | the hand-over's guard is keeping iOS (a hand-over less than 10 minutes ago), or the loader gave up ("failed to get kernel_base" in `/var/log/cascadia-linux.log` on iOS: seen in one iOS session, not investigated).  Either way: wait out the 10 minutes, restart iOS, tap Jailbreak again |
 | the tablet reset by itself to the Apple logo | a kernel panic (`panic=10` restarts into iOS).  Nothing to repair.  If it was on the cable, `ipad-runs/kernel-follow-*.log` on the computer has the kernel's last words |
 
@@ -39,6 +39,18 @@ Without a computer: don't tap Jailbreak.  iOS without the jailbreak never
 hands over.  The daemon also refuses to hand over twice within ten minutes
 and more than once per start of iOS, so a fault cannot loop.
 
+**With an untethered jailbreak** iOS is jailbroken at every start, so
+the daemon would hand over at every start: `hold` is what keeps iOS, and
+it stays set (INSTALL.md B.6).  Slate OS then starts only from the
+launcher.  In the launcher, **Cancel** or leaving the app withdraws a
+start that has not handed over yet; it starts at most once for each
+start of iOS; and one file switches it off altogether:
+
+```bash
+# on the iPad, as the ordinary user or over ssh
+touch /var/mobile/Media/Slate/launcher-off     # the launcher refuses and says so; rm it to allow starts again
+```
+
 ## 3. Android does not start, or starts wrong
 
 | symptom | cause, and the way out |
@@ -48,6 +60,8 @@ and more than once per start of iOS, so a fault cannot loop.
 | an application or `com.android.phone` "has stopped" right after a start from the flash | look before restarting anything: `slate-android logcat -d -b crash`.  (2026-12-03: the package manager deleting data on an overlay it could not label; fixed in the ramdisk since) |
 | a new system image does not boot | put the last milestone back: `android/scripts/milestone.sh list`, `milestone.sh restore NAME` (Android stopped on the tablet first), `slate-android start` |
 | a new boot bundle does not boot (dark screen for good after Home) | Power + Home 10 s, Jailbreak, then boot the bundle that last worked: copy it from `/mnt/development/SlateAndroid/store-backup/staging-bundle-*-booted.bin` to `devices/a5/output/staging-bundle.bin` and `android/scripts/ipad-boot.sh` |
+| a kernel installed alone (`kernel-install`) does not start (dark for good after Home) | Power + Home 10 s: iOS starts, since nothing of iOS was changed.  Then `android/scripts/ios-standalone.sh kernel-restore`: the kernel that was replaced is kept on the computer (`/mnt/development/SlateAndroid/kernel-keep/`) and on the iPad (`/private/var/slate-recovery/`).  **`kernel-restore` has not been exercised on the test iPad**; `boot-remove && boot-install` with the last milestone's bundle is the tried way |
+| the launcher shows "Not started" | it says why on the screen: iOS did not settle in 8 minutes (restart iOS, wait a few minutes, tap again), this iOS session has made its one start (restart iOS), the battery is below 10% (charge), or the launcher is switched off (section 2).  Its lines in `/var/log/slate-handover.log` on iOS begin `launcher2:` |
 | the standalone start fails after new files were installed on the iPad | iOS still boots.  Jailbreak with `hold`, then `ios-standalone.sh boot-remove && boot-install` and `store-install` with the milestone's files (`milestones/NAME/pcless`, `milestones/NAME/standalone`) |
 
 ## 4. `/data`
@@ -76,6 +90,8 @@ and more than once per start of iOS, so a fault cannot loop.
 All of it, in iOS (jailbroken, on the cable, `hold` first):
 
 ```bash
+android/scripts/ios-standalone.sh launcher2-remove  # the native launcher: app, helper, launchd entry (Alpha 0.2)
+android/scripts/ios-standalone.sh launcher-remove   # the first launcher, if installed
 android/scripts/ios-standalone.sh handover-remove   # the daemon
 android/scripts/ios-standalone.sh boot-remove       # kernel, ramdisk, device tree, loader
 android/scripts/ios-standalone.sh store-remove      # /slate
@@ -104,12 +120,24 @@ The image of the whole flash taken on 2026-12-03
 what was there.  It **cannot be written back** by anything in this
 project.
 
-## 7. What is kept, and where
+## 7. Procedures here that have not been exercised
+
+Holding Power + Home to get back to iOS has been used many times. The
+following are written down but have **not** been run on the test iPad;
+treat them as untested (the table is in ALPHA_0.2.md section 4):
+`kernel-restore`; `launcher2-remove` and `launcher-remove`;
+`handover-remove` and `store-remove`; `dict-restore` for the whole set
+(one bundle was rehearsed); an Update or Restore of iOS through iTunes
+or Finder. The saved flash image cannot be written back by anything in
+this project.
+
+## 8. What is kept, and where
 
 | | where |
 |---|---|
 | milestones (system image, ramdisk, boot bundle, standalone pack, commit) | `/mnt/development/SlateAndroid/milestones/`, tags `milestone/NAME` |
 | every boot bundle that booted | `/mnt/development/SlateAndroid/store-backup/` |
+| the kernel that `kernel-install` replaced | `/mnt/development/SlateAndroid/kernel-keep/`, and `/private/var/slate-recovery/` on the iPad |
 | copies of `data.img` | the same directory |
 | iOS's keyboard dictionaries | `/mnt/development/SlateAndroid/ios-backup/` |
 | the flash image | `/mnt/development/SlateAndroid/ipad-runs/20261203-nandfull/` |

@@ -1,0 +1,16 @@
+diff --git a/modules/gralloc/framebuffer.cpp b/modules/gralloc/framebuffer.cpp
+index 7ef8098..41fb41a 100644
+--- a/modules/gralloc/framebuffer.cpp
++++ b/modules/gralloc/framebuffer.cpp
+@@ -292,7 +292,10 @@ int mapFrameBufferLocked(struct private_module_t* module)
+         return -errno;
+     }
+     module->framebuffer->base = intptr_t(vaddr);
+-    memset(vaddr, 0, fbSize);
++    /* Slate OS: not cleared.  What is on the panel when Android starts is
++     * the boot splash, and it stays until hwcomposer.k93 has a picture to
++     * put there (device/slate/k93/hwcomposer): this allocator only maps the
++     * framebuffer to learn its size, and never draws on it. */
+     return 0;
+ }
+ 

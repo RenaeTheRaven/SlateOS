@@ -60,6 +60,7 @@ Slate OS.
 | `gallery/android-alpha-0.1/03-fdroid.png` | a screenshot of F-Droid | the application: GPL-3.0-or-later |
 | `gallery/android-alpha-0.1/04-shattered-pixel-dungeon-gpu.png` | a screenshot of Shattered Pixel Dungeon (Evan Debenham) | the game: GPL-3.0 |
 | the other Android screenshots | AOSP's own applications | Apache-2.0 |
+| `gallery/android-alpha-0.2/01-launcher.png` | the Slate OS launcher's picture of its own screen on iOS | Slate OS's own |
 
 ## 4. Fetched when you build (not in this repository)
 
@@ -84,6 +85,14 @@ Slate OS.
   trees, Wi-Fi, Bluetooth and touch firmware, the GPU's firmware and the
   data computed from Apple's GPU driver. They are produced on the user's
   own computer from the user's own device's firmware.
+- **Apple's SDK, headers and developer tools.** The iOS launcher
+  (`android/ios/native-launcher/`, Alpha 0.2) is compiled against
+  declarations written by hand from Apple's public documentation
+  (`mini-uikit.h`) and linked by a linker written for it (`machlink.py`);
+  its one binary in the repository, `prebuilt/SlateLauncher`, is built
+  from that source and is Slate OS's own (GPL-2.0).
+- **A jailbreak or an untether.** The test iPad's are their own authors'
+  work, installed by its owner.
 - **Keys for Apple's firmware.**
 - **Images or dumps of any device's flash**, and files copied out of iOS.
 - **Imagination Technologies' video-decoder firmware.** It is described in

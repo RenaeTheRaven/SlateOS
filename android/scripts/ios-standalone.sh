@@ -24,6 +24,13 @@
 #   ios-standalone.sh dict-restore     put everything back from the backup
 #   ios-standalone.sh boot-install     the start-from-iOS files (the port's
 #                                      tools/k93-pcless.sh install)
+#   ios-standalone.sh kernel-install [FILE]
+#                                      /kernelcache alone, when only the
+#                                      kernel changed: the one it replaces is
+#                                      kept on the computer and on the iPad
+#   ios-standalone.sh kernel-restore [NAME]
+#                                      put a kept kernel back from the iPad's
+#                                      own copy (no NAME: list them)
 #   ios-standalone.sh store-install    Android's system image, ramdisk, GPU
 #                                      data and data seed into /slate
 #   ios-standalone.sh seed-install     the data seed alone, into /slate
@@ -38,6 +45,19 @@
 #                                      (android/ios; the owner's word first)
 #   ios-standalone.sh handover-remove  take it off again
 #   ios-standalone.sh stay | go        keep iOS at the next jailbreak | hand over again
+#   ios-standalone.sh launcher-install the Slate OS icon and its root helper
+#                                      (android/ios/launcher; the owner's word
+#                                      first): one start for one tap
+#   ios-standalone.sh launcher-test    the helper under launchd, without
+#                                      handing over: switched off, and withdrawn
+#   ios-standalone.sh launcher-remove  take all of it off again
+#   ios-standalone.sh launcher2-install | launcher2-test | launcher2-remove
+#                                      the native launcher (android/ios/
+#                                      native-launcher), beside the first one;
+#                                      the test runs its helper as a dry run
+#   ios-standalone.sh launcher2-snaps DIR
+#                                      ask the app for pictures of its own
+#                                      screen and fetch them (debugging)
 #   ios-standalone.sh handover-test    the daemon's three guards, under launchd, without handing over
 #   ios-standalone.sh handover-fire    load the daemon as the jailbreak does: it hands over
 #   ios-standalone.sh handover-log     the daemon's log on the iPad
@@ -55,6 +75,8 @@
 # Every step that changes the iPad says what it will do first, and appends
 # what it did to $LOG (on the computer) and to /slate/CHANGES.txt (on the iPad).
 set -euo pipefail
+# the iPad 2 Wi-Fi among several iOS devices on USB (lib/usbmux.py)
+export IOS_USB_PRODUCT="${IOS_USB_PRODUCT:-0x129f}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ROOT="$REPO/devices/a5"
 ART="${ART:-/mnt/development/SlateAndroid}"
@@ -350,6 +372,60 @@ cmd_boot_install() {
     record "boot-install: done (/kernelcache /ramdisk /devicetree /usr/local/cascadia /usr/bin/linux)"
 }
 
+# Only the kernel.  boot-install rebuilds and replaces all six start files,
+# the patched loader among them; after a kernel change only /kernelcache
+# differs, and the loader, the device tree and the `linux` command that are
+# known to work are better left exactly as they are.  The kernel being
+# replaced is kept twice: on the computer ($KEEP) and on the iPad's Data
+# partition ($IKEEP), from where kernel-restore puts it back with no file
+# from the computer.  System has no room for two kernels, so between the
+# removal and the rename the tablet starts only from the computer.
+KEEP="${KEEP:-$ART/kernel-keep}"
+IKEEP=/private/var/slate-recovery
+cmd_kernel_install() {
+    local new="${1:-$ROOT/build/k93/pcless-new/kernelcache}"
+    [ -s "$new" ] || fail "no $new (scripts/make-pcless.py --out a new directory)"
+    connect; system_rw
+    ios "[ -x /usr/bin/linux ] && [ -s /usr/local/cascadia/iBEC.upgrade ] && [ -s /devicetree ] && [ -s /ramdisk ]" \
+        || fail "the start files are not all on the iPad: $0 boot-install"
+    local newsha oldsha name got
+    newsha=$(sha256sum "$new" | cut -d' ' -f1)
+    mkdir -p "$KEEP"
+    if ios "[ -s /kernelcache ]"; then
+        ios "cat /kernelcache" > "$KEEP/incoming"
+        oldsha=$(sha256sum "$KEEP/incoming" | cut -d' ' -f1)
+        if [ "$oldsha" = "$newsha" ]; then rm -f "$KEEP/incoming"; note "this kernel is already installed (sha256 ${newsha:0:16}...)"; return 0; fi
+        name="kernelcache-${oldsha:0:16}"
+        mv "$KEEP/incoming" "$KEEP/$name"
+        note "the installed kernel kept on the computer: $KEEP/$name"
+        ios "mkdir -p $IKEEP && cp /kernelcache $IKEEP/$name.new"
+        got=$(ios "cat $IKEEP/$name.new" | sha256sum | cut -d' ' -f1)
+        [ "$got" = "$oldsha" ] || { ios "rm -f ${IKEEP:?}/$name.new"; fail "the copy on the iPad's Data partition is not whole: nothing replaced"; }
+        ios "mv $IKEEP/$name.new $IKEEP/$name"
+        note "and on the iPad: $IKEEP/$name"
+        record_ios "kernel-install: /kernelcache (sha256 ${oldsha:0:16}...) kept as $IKEEP/$name and on the computer"
+        ios "rm -f /kernelcache /kernelcache.new; sync"
+    fi
+    put "$new" /kernelcache
+    ios "chown root:wheel /kernelcache; chmod 644 /kernelcache"
+    record_ios "kernel-install: /kernelcache is now sha256 ${newsha:0:16}... ($(stat -c%s "$new") bytes); nothing else changed"
+    settle
+}
+
+cmd_kernel_restore() {
+    connect
+    local name="${1:-}" got
+    if [ -z "$name" ]; then ios "ls -l $IKEEP 2>/dev/null; true"; return 0; fi
+    ios "[ -s $IKEEP/$name ]" || fail "no $IKEEP/$name on the iPad"
+    system_rw
+    ios "rm -f /kernelcache /kernelcache.new; sync; cp $IKEEP/$name /kernelcache.new"
+    got=$(ios "cat /kernelcache.new" | sha256sum | cut -d' ' -f1)
+    [ "kernelcache-${got:0:16}" = "$name" ] || { ios "rm -f /kernelcache.new"; fail "the copy did not arrive whole: /kernelcache is absent, start from the computer and run kernel-install"; }
+    ios "mv /kernelcache.new /kernelcache; chown root:wheel /kernelcache; chmod 644 /kernelcache"
+    record_ios "kernel-restore: /kernelcache is $name again"
+    settle
+}
+
 cmd_boot_remove() {
     bash "$ROOT/tools/k93-pcless.sh" remove
     record "boot-remove: done"
@@ -572,6 +648,182 @@ cmd_linux_wait() {
     say "$(date +%T) Android has booted: $("${s[@]}" '/usr/local/bin/slate-android status 2>&1 | grep -E "^store:"; cut -d" " -f1 /proc/uptime' | tr '\n' ' ')"
 }
 
+# ------------------------------------------------------------ the launcher ---
+LA_APP=/Applications/SlateOS.app
+LA_PLIST=/Library/LaunchDaemons/org.slateos.launch.plist
+LA_REQ=/var/mobile/Library/Slate/launch-request
+LA_OFF=/var/mobile/Media/Slate/launcher-off
+cmd_launcher_install() {
+    local src="$REPO/android/ios/launcher" art f
+    connect; system_rw
+    ios "[ -x /usr/bin/linux ] && [ -s /kernelcache ] && [ -s $SLATE/system.sfs ]" || fail "boot-install and store-install first"
+    art=$(mktemp -d /tmp/slate-launcher-art.XXXXXX)
+    python3 -I "$src/make-art.py" "$art"
+    ios "mkdir -p $LA_APP /usr/local/cascadia /var/mobile/Library/Slate /var/mobile/Media/Slate"
+    put "$src/SlateOS.app/Info.plist" $LA_APP/Info.plist
+    put "$src/SlateOS.app/SlateOS" $LA_APP/SlateOS
+    for f in "$art"/*.png; do put "$f" "$LA_APP/$(basename "$f")"; done
+    rm -rf "${art:?}"
+    ios "chown -R root:wheel $LA_APP; chmod 755 $LA_APP $LA_APP/SlateOS; chown mobile:mobile /var/mobile/Library/Slate"
+    put "$src/slate-launch" /usr/local/cascadia/slate-launch
+    ios "chmod 755 /usr/local/cascadia/slate-launch"
+    put "$src/org.slateos.launch.plist" $LA_PLIST
+    ios "chown root:wheel $LA_PLIST; chmod 644 $LA_PLIST; launchctl load $LA_PLIST"
+    ios "if [ -x /usr/bin/su ] || [ -x /bin/su ]; then su mobile -c uicache; else uicache; fi" || note "uicache complained: the icon may need a restart of iOS to appear"
+    record_ios "launcher-install: $LA_APP, /usr/local/cascadia/slate-launch, $LA_PLIST (loaded); slate-handover untouched"
+    settle
+}
+
+cmd_launcher_remove() {
+    connect; system_rw
+    ios "launchctl unload $LA_PLIST 2>/dev/null; rm -f $LA_PLIST /usr/local/cascadia/slate-launch $LA_REQ; rm -rf /Applications/SlateOS.app; rmdir /var/mobile/Library/Slate 2>/dev/null; true"
+    ios "if [ -x /usr/bin/su ] || [ -x /bin/su ]; then su mobile -c uicache; else uicache; fi" || true
+    record_ios "launcher-remove: done"
+    settle
+}
+
+# Two of the helper's guards on the iPad itself, neither of which can hand
+# over if it works, and with launcher-off set again should the second not.
+cmd_launcher_test() {
+    connect
+    ios "[ -s $LA_PLIST ] && [ -x /usr/local/cascadia/slate-launch ]" || fail "not installed: $0 launcher-install"
+    local before after
+    lines() { ios "cat $HO_LOG 2>/dev/null; true" | grep -c 'launcher:' || true; }
+    ask() { ios "if [ -x /usr/bin/su ] || [ -x /bin/su ]; then su mobile -c 'date +%s > $LA_REQ'; else date +%s > $LA_REQ; chown mobile:mobile $LA_REQ; fi"; }
+    say "1: switched off (launcher-off), a request as the ordinary user"
+    before=$(lines)
+    ios "touch $LA_OFF"; ask; sleep 5
+    ios "cat $HO_LOG" | grep 'launcher:' | tail -n 1
+    after=$(lines)
+    [ "$after" -gt "$before" ] && ios "[ ! -e $LA_REQ ]" && note "ok: launchd started the helper, the helper refused and took the request away" \
+        || { note "FAILED: the helper did not answer (launcher-off stays set)"; return 1; }
+    say "2: a request withdrawn inside the 15 s"
+    sleep 12                                     # launchd starts a job at most once in 10 s
+    before=$(lines)
+    ios "rm -f $LA_OFF"; ask; sleep 4
+    ios "rm -f $LA_REQ; [ ! -e $LA_REQ ]" || { ios "touch $LA_OFF"; fail "could not withdraw: launcher-off set"; }
+    sleep 16
+    ios "cat $HO_LOG" | grep 'launcher:' | tail -n 1
+    if ios "cat $HO_LOG" | grep 'launcher:' | tail -n 1 | grep -q 'request withdrawn'; then
+        note "ok: withdrawn, no hand-over"
+    else
+        ios "touch $LA_OFF"; note "FAILED: no 'request withdrawn' in the log; launcher-off set"; return 1
+    fi
+    record_ios "launcher-test: switched-off and withdrawn requests both refused under launchd"
+}
+
+# ----------------------------------------------------- the native launcher ---
+L2_APP=/Applications/SlateLauncher.app
+L2_PLIST=/Library/LaunchDaemons/org.slateos.launch2.plist
+L2_HELPER=/usr/local/cascadia/slate-launch2
+L2_DIR=/var/mobile/Library/Slate
+L2_DRY=/var/root/slate-handover/dry-run
+as_mobile() { ios "cd /; su mobile -c '$1'"; }
+cmd_launcher2_install() {
+    local src="$REPO/android/ios/native-launcher" art f
+    [ -s "$src/prebuilt/SlateLauncher" ] || fail "no $src/prebuilt/SlateLauncher (build.sh)"
+    connect; system_rw
+    ios "[ -x /usr/bin/linux ] && [ -s /kernelcache ] && [ -s $SLATE/system.sfs ]" || fail "boot-install and store-install first"
+    ios "command -v ldid >/dev/null" || fail "no ldid on the iPad to sign the app with"
+    art=$(mktemp -d /tmp/slate-launcher2-art.XXXXXX)
+    python3 -I "$src/make-art.py" "$art"
+    ios "mkdir -p $L2_APP /usr/local/cascadia $L2_DIR /var/root/slate-handover; chown mobile:mobile $L2_DIR"
+    put "$src/SlateLauncher.app/Info.plist" $L2_APP/Info.plist
+    put "$src/prebuilt/SlateLauncher" $L2_APP/SlateLauncher
+    ios "chmod 755 $L2_APP/SlateLauncher && ldid -S $L2_APP/SlateLauncher" || fail "ldid could not sign the app"
+    for f in "$art"/*.png; do put "$f" "$L2_APP/$(basename "$f")"; done
+    rm -rf "${art:?}"
+    ios "chown -R root:wheel $L2_APP; chmod 755 $L2_APP"
+    put "$src/slate-launch2" $L2_HELPER
+    ios "chmod 755 $L2_HELPER"
+    put "$src/org.slateos.launch2.plist" $L2_PLIST
+    ios "chown root:wheel $L2_PLIST; chmod 644 $L2_PLIST; launchctl unload $L2_PLIST 2>/dev/null; launchctl load $L2_PLIST"
+    as_mobile uicache || note "uicache complained: the icon may need a restart of iOS to appear"
+    record_ios "launcher2-install: $L2_APP, $L2_HELPER, $L2_PLIST (loaded); the first launcher and slate-handover untouched"
+    settle
+}
+
+cmd_launcher2_remove() {
+    connect; system_rw
+    ios "launchctl unload $L2_PLIST 2>/dev/null; rm -f $L2_PLIST $L2_HELPER $L2_DIR/launch2-request $L2_DIR/launch2-alive $L2_DIR/launch2-cancel $L2_DIR/launch2-status $L2_DRY; rm -rf /Applications/SlateLauncher.app; true"
+    as_mobile uicache || true
+    record_ios "launcher2-remove: done"
+    settle
+}
+
+# The helper under launchd, as a dry run: the loader cannot run while
+# $L2_DRY exists, and the flag stays if any step fails.
+cmd_launcher2_test() {
+    connect
+    ios "[ -s $L2_PLIST ] && [ -x $L2_HELPER ]" || fail "not installed: $0 launcher2-install"
+    local ok=1 id=$(( $(date +%s) % 1000000 ))
+    l2_state() { ios "cat $L2_DIR/launch2-status 2>/dev/null; true" | sed -n -e "/^id=$1\$/,\$p" | sed -n 's/^state=//p'; }
+    l2_wait() {                                  # ID STATE SECONDS
+        local n=0 s=
+        while [ $n -lt "$3" ]; do s=$(l2_state "$1"); [ "$s" = "$2" ] && return 0; sleep 1; n=$((n + 1)); done
+        note "FAILED: wanted '$2' for request $1, have '${s:-nothing}'"; return 1
+    }
+    # Stands in for the app's heartbeat.  It stops when /tmp/l2-stop appears:
+    # ending the ssh session does not end the loop on the iPad (2026-12-06:
+    # one from an earlier test kept the file fresh for nine minutes, made the
+    # helper take a closed app for an open one, and its truncating writes
+    # made it take an open app for a closed one).
+    l2_alive() { ios "cd /; rm -f /tmp/l2-stop; n=0; while [ \$n -lt $1 ] && [ ! -e /tmp/l2-stop ]; do su mobile -c 'date +%s > $L2_DIR/launch2-alive.t && mv $L2_DIR/launch2-alive.t $L2_DIR/launch2-alive'; sleep 1; n=\$((n + 1)); done" & ALIVE_PID=$!; }
+    l2_alive_stop() {
+        ios "touch /tmp/l2-stop; sleep 3; ps ax | grep 'launch2-alive' | grep -v grep | grep -q . && echo STRAY; rm -f /tmp/l2-stop; true" | grep -q STRAY && { note "FAILED: a heartbeat loop is still running on the iPad"; ok=0; }
+        wait "$ALIVE_PID" 2>/dev/null || true
+    }
+    ios "mkdir -p /var/root/slate-handover && touch $L2_DRY && rm -f $L2_DIR/launch2-cancel"
+    say "1: a check"
+    as_mobile "echo check $id > $L2_DIR/launch2-request"
+    if l2_wait $id ready 15 || l2_wait $id notready 2; then ios "sed -n -e '/^state=/p' -e '/^detail=/p' -e '/^load10=/p' -e '/^kernel=/p' $L2_DIR/launch2-status" | sed 's/^/    /'; else ok=0; fi
+    say "2: a start with no app in front (no launch2-alive)"
+    ios "ps ax | grep 'launch2-alive' | grep -v grep | grep -q ." && fail "a heartbeat loop from an earlier test is running on the iPad: stop it first"
+    id=$((id + 1)); ios "rm -f $L2_DIR/launch2-alive"
+    as_mobile "echo launch $id > $L2_DIR/launch2-request"
+    if l2_wait $id cancelled 15 || l2_wait $id refused 2; then ios "sed -n 's/^detail=/    /p' $L2_DIR/launch2-status"; else ok=0; fi
+    say "3: a start, cancelled after 4 s"
+    id=$((id + 1)); l2_alive 12
+    sleep 2
+    as_mobile "echo launch $id > $L2_DIR/launch2-request"
+    sleep 4
+    as_mobile "echo $id test > $L2_DIR/launch2-cancel"
+    if l2_wait $id cancelled 10 || l2_wait $id refused 2; then ios "sed -n 's/^detail=/    /p' $L2_DIR/launch2-status"; else ok=0; fi
+    l2_alive_stop
+    say "3b: a cancel for another request is ignored, an empty alive file is not the end"
+    id=$((id + 1)); l2_alive 8
+    sleep 2
+    as_mobile "echo launch $id > $L2_DIR/launch2-request"
+    sleep 2
+    as_mobile "echo 1 old > $L2_DIR/launch2-cancel"
+    sleep 3
+    [ "$(l2_state $id)" = cancelled ] && { note "FAILED: cancelled by a cancel for another request"; ok=0; }
+    as_mobile "echo $id test > $L2_DIR/launch2-cancel"
+    if l2_wait $id cancelled 10; then ios "sed -n 's/^detail=/    /p' $L2_DIR/launch2-status"; else ok=0; fi
+    l2_alive_stop
+    say "4: a start nobody cancels, as a dry run (waits for iOS to be calm, 8 minutes at most)"
+    id=$((id + 1)); l2_alive 520
+    sleep 2
+    as_mobile "echo launch $id > $L2_DIR/launch2-request"
+    if l2_wait $id refused 510; then ios "sed -n -e 's/^detail=/    /p' -e 's/^waited=/    waited /p' $L2_DIR/launch2-status"; else ok=0; fi
+    l2_alive_stop
+    ios "cat $HO_LOG" | grep 'launcher2:' | tail -n 5 | sed 's/^/    /'
+    if [ $ok = 1 ] && ios "cat $HO_LOG" | grep 'launcher2:' | tail -n 1 | grep -q 'dry run: would hand over'; then
+        ios "rm -f $L2_DRY"
+        record_ios "launcher2-test: check, no-app, cancel and dry-run start all as intended; dry-run flag removed"
+    else
+        note "FAILED: the dry-run flag stays set ($L2_DRY)"; return 1
+    fi
+}
+
+cmd_launcher2_snaps() {
+    local out="${1:?a directory for the pictures}" f
+    connect
+    mkdir -p "$out"
+    for f in $(ios "ls $L2_DIR 2>/dev/null | grep '^snap-.*png\$'; true"); do ios "cat $L2_DIR/$f" > "$out/$f"; done
+    ls -l "$out"
+}
+
 cmd_stay() { connect; ios "mkdir -p /var/mobile/Media/Slate && touch /var/mobile/Media/Slate/stay-in-ios"; record_ios "stay: iOS stays at the next jailbreak"; }
 cmd_go()   { connect; ios "rm -f /var/mobile/Media/Slate/stay-in-ios"; record_ios "go: hand-over armed again"; }
 
@@ -586,6 +838,8 @@ case "$c" in
     dict-restore) cmd_dict_restore ;;
     boot-install) cmd_boot_install ;;
     boot-remove) cmd_boot_remove ;;
+    kernel-install) cmd_kernel_install "$@" ;;
+    kernel-restore) cmd_kernel_restore "$@" ;;
     store-install) cmd_store_install ;;
     seed-install) cmd_seed_install ;;
     ramdisk-install) cmd_ramdisk_install ;;
@@ -597,10 +851,17 @@ case "$c" in
     handover-test) cmd_handover_test ;;
     handover-fire) cmd_handover_fire ;;
     handover-log) cmd_handover_log ;;
+    launcher-install) cmd_launcher_install ;;
+    launcher-remove) cmd_launcher_remove ;;
+    launcher-test) cmd_launcher_test ;;
+    launcher2-install) cmd_launcher2_install ;;
+    launcher2-remove) cmd_launcher2_remove ;;
+    launcher2-test) cmd_launcher2_test ;;
+    launcher2-snaps) cmd_launcher2_snaps "$@" ;;
     stay) cmd_stay ;;
     hold) cmd_hold "$@" ;;
     handover-watch) cmd_handover_watch "$@" ;;
     linux-wait) cmd_linux_wait "$@" ;;
     go) cmd_go ;;
-    *) sed -n '3,48p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '3,68p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -725,6 +725,20 @@ make_overlay_common() {
         else
             note "no slate-loop in $nd: image files will be mounted through the page cache (android/nand/build.sh)"
         fi
+        # the boot splash (android/splash): started by stage 1, fed by stage
+        # 2 and slate-android.  SLATE_SPLASH_DIR= takes one already built;
+        # SLATE_SPLASH=off leaves it out (the screen stays black until
+        # Android's boot animation, as in Alpha 0.1).
+        if [ "${SLATE_SPLASH:-on}" = on ]; then
+            local sd="${SLATE_SPLASH_DIR:-$ROOT/build/k93/splash}"
+            [ -n "${SLATE_SPLASH_DIR:-}" ] || sh "$REPO/android/splash/build.sh" "$sd" >/dev/null \
+                || fail "the boot splash did not build (android/splash/build.sh)"
+            install -m 755 "$sd/slate-splash" "$OVL/usr/local/bin/slate-splash"
+            note "ok: slate-splash (the boot splash)"
+        else
+            rm -f "$OVL/usr/local/bin/slate-splash"
+            note "no boot splash (SLATE_SPLASH=off)"
+        fi
         note "ok: slate-android (autostart: ${SLATE_ANDROID_AUTOSTART:-1})"
     fi
     # The time zone: this machine's, the iPad's owner's (stage 2 sets the
@@ -973,7 +987,7 @@ cmd_build() {
     # kernel's command line, wherever it is started from.
     if [ "$EDITION" = android ]; then
         mkdir -p "$ROOT/build"
-        sed 's/ iomem=relaxed"/ iomem=relaxed androidboot.hardware=k93 androidboot.selinux=permissive slate.edition=android loop.max_part=7"/' \
+        sed 's/ iomem=relaxed"/ iomem=relaxed androidboot.hardware=k93 androidboot.selinux=permissive slate.edition=android loop.max_part=7 apple_sgx.idle_off_ms=3000 apple_sgx.clock_mode=2 apple_pmu_wled.standby=1"/' \
             "$ROOT/$DTS" > "$ROOT/build/${BOARD}ap-android.dts"
         grep -q 'androidboot.hardware=k93' "$ROOT/build/${BOARD}ap-android.dts" || fail "could not add Android's boot arguments"
         # Every kernel message used to go out of the serial port nobody

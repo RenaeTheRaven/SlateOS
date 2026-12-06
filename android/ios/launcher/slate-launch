@@ -1,0 +1,76 @@
+#!/bin/sh
+# slate-launch -- the root half of the home-screen launcher
+# (android/ios/launcher/README.md).
+#
+# launchd starts it (org.slateos.launch.plist, WatchPaths) when the Slate OS
+# icon has written a request.  It hands the iPad over once, for that one
+# request.  It does not touch slate-handover, its plist or the stay-in-ios
+# flag: that flag keeps meaning "no hand-over by itself when iOS starts",
+# and the icon means "now, this once".  The daemon's records are shared:
+# a start from the icon counts as the daemon's last hand-over.  Of the
+# daemon's rules these hold here too:
+#   - one loader for each start of iOS;
+#   - not while iOS is busy (one-minute load under 3.0 twice running; it
+#     waits up to eight minutes for that, so a tap soon after a restart
+#     is answered late, not refused).
+# Added here:
+#   - the request must be fresh (under 60 s old): a request left over from
+#     before a restart does nothing;
+#   - /var/mobile/Media/Slate/launcher-off switches the icon off;
+#   - 15 s in which pressing Home on the launch picture withdraws it.
+# Not here: the daemon's "no hand-over less than ten minutes after the last
+# one".  That rule stops a loop of starts nobody asked for.  A tap is asked
+# for, and no tap can repeat by itself: the request is removed before the
+# loader runs and is ignored once it is a minute old.  With the rule in, the
+# owner's taps after a restart were refused nine times (2026-12-06).
+REQ=/var/mobile/Library/Slate/launch-request
+OFF=/var/mobile/Media/Slate/launcher-off
+STATE=/var/root/slate-handover
+LOG=/var/log/slate-handover.log
+log() { echo "$(date) launcher: $*" >> $LOG; }
+
+[ -e "$REQ" ] || exit 0
+asked=$(sed -e 's/[^0-9]//g' -e q "$REQ" 2>/dev/null)
+now=$(date +%s)
+[ -x /usr/bin/linux ] && [ -s /kernelcache ] && [ -s /slate/system.sfs ] || { rm -f "${REQ:?}"; log "Slate OS is not installed: nothing to do"; exit 0; }
+[ -e $OFF ] && { rm -f "${REQ:?}"; log "launcher-off: staying"; exit 0; }
+age=$((now - ${asked:-0}))
+if [ -z "$asked" ] || [ $age -lt 0 ] || [ $age -ge 60 ]; then
+    rm -f "${REQ:?}"; log "request is not fresh (age $age s): ignored"; exit 0
+fi
+mkdir -p $STATE
+boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p')
+if [ -n "$boot" ] && [ "$(cat $STATE/boot 2>/dev/null)" = "$boot" ]; then
+    rm -f "${REQ:?}"; log "a loader already ran since iOS started: staying (restart iOS first)"; exit 0
+fi
+# The withdrawal window: the icon's own process removes the request when it
+# is ended (Home) before its 15 s are over.
+sleep 15
+[ -e "$REQ" ] || { log "request withdrawn"; exit 0; }
+rm -f "${REQ:?}"
+# iOS needs four to five minutes after a restart before its load is under
+# CALM (seen 2026-12-06: 6.6 three minutes in, 1.0 five minutes in), and the
+# reason for waiting is real (slate-handover: a loader run at load 10 hung
+# the wake).  With 120 s here a tap one minute after a restart was refused;
+# the daemon's own 480 s covers it.
+CALM=30
+PATIENCE=480
+load10() { sysctl -n vm.loadavg 2>/dev/null | sed -n 's/^{ \([0-9]*\)\.\([0-9]\)[0-9]* .*/\1\2/p'; }
+waited=15; calm=0
+while :; do
+    [ -e $OFF ] && { log "launcher-off: staying"; exit 0; }
+    l=$(load10); l=${l:-0}
+    if [ "$l" -lt $CALM ]; then calm=$((calm + 1)); else calm=0; fi
+    [ $calm -ge 2 ] && break
+    if [ $waited -ge $PATIENCE ]; then log "iOS is busy (load $l, in tenths) after $waited s: staying"; exit 0; fi
+    sleep 10; waited=$((waited + 10))
+done
+log "iOS calm after $waited s (load $l, in tenths)"
+date +%s > $STATE/last
+[ -n "$boot" ] && echo "$boot" > $STATE/boot
+log "handing over to Slate OS"
+sync
+# the loader as a child, for the reasons in slate-handover
+( trap '' HUP PIPE; exec /usr/bin/linux ) < /dev/null >> $LOG 2>&1 &
+wait $!
+log "loader came back (status $?): no hand-over"

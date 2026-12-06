@@ -15,6 +15,13 @@ up first, with recovery verified and iOS's essential functions kept.  Not
 approved: erasing iOS, raw NAND writes, the untethered jailbreak (to be
 investigated only).
 
+Later (2026-12-05/06): the owner installed the iocaste untether
+themselves (it is not Slate OS's, and nothing here installs it), and
+approved one test file on Data for the storage checks, the installation
+of a kernel alone with the previous one kept, and the two launchers.
+Still not approved, and not done: erasing iOS, any raw write to the
+flash, a partition or boot-chain change, a start without a request.
+
 ## Before anything was changed
 
 | | |
@@ -46,13 +53,26 @@ investigated only).
 | 15 | 2026-12-04 03:24 | **Android's store replaced** in `/slate`: image 31 in 64 KiB blocks, `system.sfs` 200,880,128 bytes (sha256 `6bcbaf5106a5...`), `data-seed.sfs` 29,089,792 bytes (`ea32f3c2b8d8...`), `ramdisk.img`, `gpu/sgx2d/`, manifest; the old image and seed were removed first (no room for two); each file's size and sha256 checked on the iPad | System: 10 MiB free, as before | `ios-standalone.sh store-install` with the pack of milestone `ipad-standalone-20261203`, or `store-remove` |
 | 16 | 2026-12-04 03:24-03:26 | **boot files replaced**: `/kernelcache` 38,420,252 bytes (kernel bundle e1a6220c: the Wi-Fi bus fixes, quiet console, flash tools), `/ramdisk`, `/devicetree`, `kloader`, `iBEC.upgrade`, `/usr/bin/linux`. The first attempt stopped with "No space left on device": the port's installer writes the new kernel beside the old one, and 10 MiB free do not hold 38 MB. It left a partial `/kernelcache.new` and the old files untouched. `boot-install` now removes such a remnant, and the old `/kernelcache` when there is no room for two, before it copies; the second run verified all six files | between the two runs System was full for about a minute; iOS showed nothing of it | `ios-standalone.sh boot-install` with the older bundle, or `boot-remove` |
 | 17 | 2026-12-04 03:26 | go: hand-over armed again; `linux` run over ssh | nothing written | - |
+| 18 | 2026-12-04 08:02-08:05 | **boot files and store replaced** by the build with the boot splash (the old `/kernelcache` removed first: System had 10 MiB free); hand-over armed again | `/kernelcache` (sha256 `eefa38f91c08f0e0...`), `/ramdisk`, `/devicetree`; `/slate` 229 MiB; System 9 MiB free | `milestone.sh restore`, then `store-install` and `boot-install` |
+| 19 | 2026-12-04 08:26 | store replaced once more (the same build, a corrected image) | `/slate` 229 MiB | the same |
+| 20 | 2026-12-05 | **the iocaste untether, installed by the owner** (not by this tooling; not in the repository) | iOS starts jailbroken; the hand-over daemon therefore runs at every start of iOS | the owner's to remove |
+| 21 | 2026-12-05 | `stay-in-ios` set, and left set: with the untether the daemon would otherwise hand over at every start of iOS | one file in Data (`/var/mobile/Media/Slate/stay-in-ios`); the daemon's log says "stay-in-ios: staying" at each start | `ios-standalone.sh go` (not run since; a start without a request is not approved) |
+| 22 | 2026-12-06 | storage checks: one test file of 1 GiB on Data, written by iOS with `dd` | `/private/var/slate-test/container.img`; **still there** | delete that one file |
+| 23 | 2026-12-05 23:32 | **kernel replaced alone** (`kernel-install`): the installed kernel kept first on the computer and on Data, compared by sha256 | `/kernelcache` is bundle 4da5bc1b (39,123,548 bytes, sha256 `4b00d5b40eee6747...`); `/private/var/slate-recovery/kernelcache-eefa38f91c08f0e0` | `kernel-restore` (**not yet exercised**) |
+| 24 | 2026-12-05 23:35 | **first launcher** (`launcher-install`): an icon and a root helper started by launchd | `/Applications/SlateOS.app`, `/usr/local/cascadia/slate-launch`, `/Library/LaunchDaemons/org.slateos.launch.plist` (loaded); the hand-over daemon untouched | `launcher-remove` |
+| 25 | 2026-12-06 00:11, 00:26 | first launcher's helper replaced twice (the ten-minute rule taken off the icon's path; waits up to 480 s for iOS to settle) | `/usr/local/cascadia/slate-launch` | the same |
+| 26 | 2026-12-06 01:27, 01:35 | **native launcher** (`launcher2-install`), beside the first: the app (signed on the iPad by `ldid -S`, ad hoc), a root helper started by launchd | `/Applications/SlateLauncher.app`, `/usr/local/cascadia/slate-launch2`, `/Library/LaunchDaemons/org.slateos.launch2.plist` (loaded); its request and status files in `/var/mobile/Library/Slate/` | `launcher2-remove` |
+| 27 | 2026-12-06 01:29-01:42 | native launcher tested: a root-only `dry-run` flag set and removed again; `debug-snapshot` set so that the app saves pictures of its own screen | `/var/mobile/Library/Slate/debug-snapshot` and `snap-NN.png` there (**still there**) | delete them |
+| 28 | 2026-12-06 01:45-02:05 | three starts from the native launcher (`slate-launch2` ran the loader) | nothing written but the helper's log and its two state files in `/var/root/slate-handover/` | - |
 
 The six dictionaries that are left stay: the owner said so on 2026-12-03
 ("Preserve the remaining dictionaries").  English typing is not affected by
 the removal; keyboards of the 48 removed languages, if added later, come
 without autocorrection until their bundle is restored.
 
-Not on the iPad: the hand-over daemon (`android/ios`), the untether.
+Times are UTC; the test iPad's clock is ten hours ahead.
+
+On the iPad and not Slate OS's: the jailbreak and the untether.
 
 iOS after the removal: booted three times since (after the loader test and
 after two resets), Carbon ran, ssh and Cydia's daemons loaded.  Typing in

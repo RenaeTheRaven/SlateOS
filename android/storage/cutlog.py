@@ -281,6 +281,63 @@ def run(cmd):
     return p.returncode, p.stdout.decode('utf-8', 'replace')
 
 
+# ------------------------------------------- a container in listed ranges ---
+# check --ranges FILE: the logged disk is a volume of which only the listed
+# ranges ("START SECTORS" lines, in the container's order) are ours.  The
+# first --header-sectors of the container hold the session marker; the file
+# system is the rest.  Three more things are then checked at every cut: no
+# write ever went outside the ranges, the bytes outside them are the base
+# image's, and a marker that says "clean" is on a file system that needs no
+# repair.
+
+def load_ranges(path):
+    return [tuple(int(x) for x in l.split()[:2]) for l in open(path) if l.strip() and not l.startswith('#')]
+
+
+def inside(ranges, sector, nsect):
+    return any(s <= sector and sector + nsect <= s + n for s, n in ranges)
+
+
+def extract(vol, ranges, skip, out):
+    """the container without its first `skip` sectors, as one image"""
+    with open(vol, 'rb') as v, open(out, 'wb') as o:
+        for s, n in ranges:
+            if skip >= n:
+                skip -= n
+                continue
+            v.seek((s + skip) * SECT)
+            left = (n - skip) * SECT
+            skip = 0
+            while left:
+                c = v.read(min(left, 1 << 22))
+                o.write(c)
+                left -= len(c)
+
+
+def marker(vol, ranges):
+    with open(vol, 'rb') as v:
+        v.seek(ranges[0][0] * SECT)
+        m = v.read(SECT).split(b'\n')[0].decode('ascii', 'replace')
+    f = dict(x.split('=', 1) for x in m.split() if '=' in x)
+    return f.get('state') if m.startswith('SLATE-CONTAINER v1 ') else None
+
+
+def outside_hash(vol, ranges):
+    h = hashlib.sha256()
+    size = os.path.getsize(vol)
+    pos = 0
+    with open(vol, 'rb') as v:
+        for s, n in sorted(ranges) + [(size // SECT, 0)]:
+            v.seek(pos)
+            left = s * SECT - pos
+            while left > 0:
+                c = v.read(min(left, 1 << 22))
+                h.update(c)
+                left -= len(c)
+            pos = (s + n) * SECT
+    return h.hexdigest()
+
+
 def cmd_check(a):
     ops, apks = [], {}
     if a.gen:
@@ -297,6 +354,13 @@ def cmd_check(a):
     n = len(e)
     if n == 0:
         sys.exit('the log is empty')
+    ranges = load_ranges(a.ranges) if a.ranges else None
+    if ranges:
+        stray = [x for x in e if (x[3] is not None or x[0] & DISCARD) and not inside(ranges, x[1], x[2])]
+        print('container: %d ranges, %.1f MiB; header %d sectors; writes and discards outside the ranges: %d of %d' % (
+            len(ranges), sum(n for _, n in ranges) * SECT / 2**20, a.header_sectors, len(stray),
+            sum(1 for x in e if x[3] is not None or x[0] & DISCARD)))
+        base_outside = outside_hash(a.base, ranges)
     lo, hi = max(1, a.first or 1), min(n, a.last or n)
     rnd = random.Random(a.seed)
     cuts = sorted(set([hi] + [rnd.randrange(lo, hi + 1) for _ in range(a.cuts - 1)]))
@@ -306,7 +370,7 @@ def cmd_check(a):
     test = os.path.join(work, 'test.img')
     shutil.copyfile(a.base, durable)
     done = 0                                    # entries applied to the durable image
-    res = {'cuts': 0, 'bad': 0, 'fsck_rc': {}, 'm': [], 'dropped': 0, 'journal': 0}
+    res = {'cuts': 0, 'bad': 0, 'fsck_rc': {}, 'm': [], 'dropped': 0, 'journal': 0, 'marker': {}}
     failures = []
     with open(a.log, 'rb') as log:
         for k in cuts:
@@ -330,11 +394,25 @@ def cmd_check(a):
                         dropped += 1
                         continue
                     apply(img, log, e[j])
+            vol, pre = test, None
+            if ranges:
+                state = marker(vol, ranges)
+                res['marker'][state] = res['marker'].get(state, 0) + 1
+                if state not in ('clean', 'dirty'):
+                    pre = 'the session marker cannot be read'
+                elif outside_hash(vol, ranges) != base_outside:
+                    pre = 'bytes outside the ranges differ from the base image'
+                test = os.path.join(work, 'fs.img')
+                extract(vol, ranges, a.header_sectors, test)
+                if pre is None and state == 'clean' and run(['e2fsck', '-fn', test])[0] != 0:
+                    pre = 'the marker says clean and the file system needs repair'
             rc, out = run(['e2fsck', '-p', test])
             res['fsck_rc'][rc] = res['fsck_rc'].get(rc, 0) + 1
             res['journal'] += 'recovering journal' in out
-            why = None
-            if rc >= 4:
+            why = pre
+            if why:
+                pass
+            elif rc >= 4:
                 why = 'e2fsck -p could not repair it (exit %d): %s' % (rc, out.strip().splitlines()[-1][:120] if out.strip() else '')
             else:
                 rc2, out2 = run(['e2fsck', '-fn', test])
@@ -365,11 +443,14 @@ def cmd_check(a):
                 if a.keep_failures and len(failures) <= 3:
                     os.makedirs(a.keep_failures, exist_ok=True)
                     run(['cp', '--sparse=always', test, os.path.join(a.keep_failures, 'cut-%d.img' % k)])
+            test = vol
     shutil.rmtree(work, ignore_errors=True)
     ms = [m for m in res['m'] if m >= 0]
     print('model %s: %d cuts in log entries %d..%d of %d; unflushed writes dropped in all: %d' % (a.model, res['cuts'], lo, hi, n, res['dropped']))
     print('  repair (e2fsck -p) exit codes: %s;  journal replayed in %d' % (
         ', '.join('%d: %d' % kv for kv in sorted(res['fsck_rc'].items())), res['journal']))
+    if ranges:
+        print('  session marker at the cut: %s' % ', '.join('%s: %d' % (k, v) for k, v in sorted(res['marker'].items(), key=str)))
     if ms and a.gen:
         print('  operations the recovered manifest vouches for: %d .. %d of %d' % (min(ms), max(ms), len(ops)))
     elif ms:
@@ -409,6 +490,8 @@ def main():
     c.add_argument('--seed', type=int, default=1)
     c.add_argument('--work')
     c.add_argument('--keep-failures')
+    c.add_argument('--ranges', help='the disk is a volume; only these ranges (START SECTORS lines) are the container')
+    c.add_argument('--header-sectors', type=int, default=0, help='sectors at the start of the container that hold the session marker')
     c.set_defaults(fn=cmd_check)
     n = sub.add_parser('count')
     n.add_argument('log')

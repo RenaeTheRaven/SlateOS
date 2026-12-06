@@ -1759,3 +1759,588 @@ To find out on the iPad before building anything: how long the loader's
 part is (the Home press against the kernel's first timestamp), and
 whether the backlight is on in it.  Open: which mark -- the stand-in the
 build draws, or the owner's artwork, whose licence is not settled.
+
+### 2026-12-04, 17:15-18:40: Alpha 0.2 -- the boot splash, built and measured on the iPad
+
+Branch `android-alpha-0.2`; Alpha 0.1 (`v0.1.0-alpha`, `android-experimental`,
+the milestone `ipad-alpha-0.1-20261204`) is as it was.  Evidence:
+`/mnt/development/SlateAndroid/ipad-runs/20261204-splash/`.
+
+**What was built** (`android/splash/README.md` has the steps and the
+hand-over):
+
+- `ui/tools/slate-splash.c` gained a plain variant (`-DSLATE_SPLASH_PLAIN`):
+  "Slate OS" in white on black, a bar, one line of text; no artwork, no
+  fade, no greeting.  Its first frame is drawn before it sleeps.
+- Stage 1 (`devices/a5/initramfs/init`) starts it first thing in the
+  Android edition.  Stage 2 and `slate-android` write the step they have
+  reached to `/run/slate-splash`; the bar moves when a step is reached
+  and at no other time.  The percentages are where the steps fell in the
+  17:10 start below.
+- The launcher's guard watches for Android's `vold`, `surfaceflinger` and
+  `bootanimation` processes (one `pidof` a quarter of a second, for the
+  next of the three) and, when the last exists, tells the splash to stop
+  and leave its picture.
+
+**Two things in Android wiped the screen long before it had a picture.**
+Found by reading the panel back over ssh once a second while Android
+started (a rehearsal: the new splash and launcher copied into the running
+tablet's RAM, nothing installed):
+
+1. gralloc's `mapFrameBufferLocked` clears the framebuffer when it first
+   maps it, which SurfaceFlinger causes as it starts.  Seen as black from
+   SurfaceFlinger's start on.  Removed
+   (`android/patches/hardware/libhardware/0002-*`): this allocator never
+   draws on the framebuffer here, `hwcomposer.k93` does.
+2. `bootanimation` swaps one black frame as soon as it runs, and its
+   first picture comes seconds later.  `hwcomposer.k93` now composes
+   frames that are black all over without copying them to the panel
+   until the first that is not, which goes out whole.
+
+A first attempt (skip frames with no layers) did nothing: the black was
+not SurfaceFlinger's empty frame.  After both changes the read-backs show
+the splash, then the animation, and no black frame between -- in the
+emulator and on the iPad's panel.
+
+**Timings, all on the iPad, in seconds after the kernel's start** (the
+kernel's own clock in its log; Android's events from its event log).
+
+Cable out, everything from the iPad's flash:
+
+| | Alpha 0.1 (17:10) | Alpha 0.1, the four release starts | Alpha 0.2 (18:35) |
+|---|---|---|---|
+| first thing drawn | Android's animation | the same | **the splash, 2.03** |
+| stage 1 starts | 1.89 | | 1.76 |
+| stage 2 starts (stage 1 waits for a cable that is not there) | 4.14 | | 4.17 |
+| the launcher starts | 4.30 | 4.1-4.3 | 4.39 |
+| the flash is mapped | 10.69 | 10.5-10.9 | 10.87 |
+| Android's init starts | 12.29 | 12.2 (one of them) | 12.36 |
+| the boot animation's service starts | 18.52 | | 18.88 |
+| the splash stops and leaves its picture | - | - | 19.19 |
+| zygote starts | 19.38 | | 19.55 |
+| the animation says it is shown | 21.99 | | 22.32 |
+| the screen is enabled | 55.68 * | | 50.72 |
+| Android's boot completed | 63 * | 55, 56, 58, 59 | **57** |
+| ... after Android's init | 51 * | 44, 45, 46, 46 | **45** |
+
+\* The 17:10 start is not a clean one: Android's system server died once
+during it (`IllegalStateException: cannot interact with a closed
+instance` in ActivityManager, at about 42 s) and zygote started it again.
+Seen once; not looked into.  The release starts are the baseline for the
+total.
+
+Cable in, the installed boot files, the computer's store (the same route
+both times):
+
+| | Alpha 0.1 (17:54) | Alpha 0.2 (18:06) |
+|---|---|---|
+| first thing drawn | Android's animation | the splash, 1.97 |
+| stage 2 starts | 2.39 | 2.61 |
+| Android's init starts | 4.50 | 4.55 |
+| the boot animation's service starts | 10.81 | 11.12 |
+| the animation says it is shown | 14.47 | 14.53 |
+| Android's boot completed | 44.5 | 45.0 |
+
+So the splash costs a quarter of a second in stage 1 (the Volume Up
+check and its start) and about a third more by the boot animation; in the
+total it is inside the spread of Alpha 0.1's own starts.
+
+What the numbers do not say:
+
+- **"The animation says it is shown" is not its first picture.**  In the
+  cable test (17:57; the bundle from RAM, panel read back seven times
+  during the start, which slows it) the animation reported 17.58 s and
+  the panel still held the splash at 20.8 s; the animation was there at
+  23.7 s.  So before the splash the screen was black for some seconds
+  longer than the animation's own figure, and with it the splash's last
+  picture stands still for that long.
+- **The Home press to the kernel's start was not separated.**  iOS left
+  the USB bus at 17:53:37.2 and the kernel started at 17:53:56.0 (+-0.6):
+  18.7 s that hold the owner's reaction to the black screen and the
+  loader's work.  The loader does not appear on USB, so the cable cannot
+  tell the two apart.  The loader's part is 18.7 s at most; the splash
+  cannot cover any of it.
+- What the owner saw on the glass was not reported back; "no black frame"
+  is from the framebuffer's contents.  The backlight is not in them.
+
+**The starts of the new build on the iPad**, in order:
+
+| time | how | result |
+|---|---|---|
+| 17:31-17:42 | three rehearsals over ssh on the running tablet (splash and launcher in its RAM) | the steps advance on the panel; the third, with the new image, has no black frame |
+| 17:57 | the cable test the owner asked for first: the bundle from RAM (kDFU), the new image from the computer | splash at 2.03 s, held at 14.35 s, animation next; boot completed at 47 s (the store answered at the second try, 2 s; and the read-backs) |
+| 18:02-18:05 | installed through iOS: `boot-install`, then `MARGIN_KB=8192 ... store-install` (the first try without the margin stopped before removing anything) | every file's checksum as in the pack |
+| 18:06 | started from iOS with the cable left in | the computer's store; the cable-in column above |
+| 18:12 | cable out (the daemon's hand-over) | from the flash; splash at 2.10 s.  The cable went back in at 51 s and the timing script then polled the tablet through the launcher's start: completed at 81 s, not a fair total.  Up to the package manager it was 0.9 s behind the 17:10 start |
+| 18:17-18:27 | a data seed made on the new image (two starts on the seed's working copy, `e2fsck`, `seed`, `pack`), installed | it was thought to be the reason for the 81 s.  It was not: the first start of the working copy on the new image took 42 s after init, the second 41 |
+| 18:28 | started from iOS; the cable pulled after the Home press | began on the computer's store, which then went away: the kernel reports its network block devices stuck for 30 s, and Android went on when the cable came back (completed at 81 s).  The splash stood at "Android: system services" meanwhile.  Not a measurement |
+| 18:35 | cable out before the jailbreak tap, back in at 174 s | **the clean one: the right-hand column of the first table** |
+
+One hand-over was lost to the jailbreak's own exploit (Carbon crashed iOS
+at 18:23; iOS came back, the next tap worked).
+
+**The instructions, again.**  Two starts were spent because "unplug, then
+press Home" at the black screen is two things at one moment, and the
+Home press is the habit.  What worked: the cable out before the
+jailbreak tap, and back in a full minute after the launcher.
+
+**State of the tablet.**  It now carries the Alpha 0.2 development build:
+`/kernelcache` from this branch's bundle (39,123,548 bytes) and `/slate`
+with the new image and seed.  Alpha 0.1's files are in the milestone
+(`pcless/`, `standalone/`), checked against their checksums before the
+store was touched; putting them back is `boot-install` and
+`store-install` from those.  The computer's store has the new image; the
+Alpha 0.1 one is the milestone's.  Nothing of this branch is published.
+
+**Not done.**  More than one clean cable-out start of the new build.  A
+start with Volume Up held (no splash).  The failure text ("Android could
+not be started") on the tablet.  The kernel's logo before stage 1.
+Progress inside the six seconds of reading the flash.
+
+### 2026-12-05: flat after a night asleep; prebuilt images (investigations, nothing run on the tablet)
+
+The owner left the iPad locked in Android overnight and found it flat.
+It was on a charger, away from the development computer, for all of
+this entry: **nothing here was measured or tested today.**
+
+- **Power** (POWER_MANAGEMENT.md).  The night matches the 410 mA measured
+  asleep on 2026-12-04 (16 h from full).  From the source and the
+  tablet's saved kernel log: the processors idle properly (CPU0 in WFI,
+  CPU1 powered down, tickless), so the drain is not a spinning idle
+  loop.  There is no suspend in the kernel, no frequency scaling, and no
+  driver of the port has suspend or runtime-PM hooks; asleep, only the
+  backlight and the drawing stop.  Wake locks cannot be the cause:
+  nothing ever suspends for them to block.  Where the 410 mA goes is
+  not known.
+- `android/power/power-probe.sh` (new, syntax-checked only): five phases
+  with the cable out, to split the current between Android's own
+  activity, Wi-Fi, CPU1 and the hardware's floor.  Its last phase is
+  also the most that suspend-to-idle could save as the drivers stand.
+- **Prebuilt images** (PREBUILT_DISTRIBUTION.md).  The Android system
+  image holds nothing of Apple's and could be a release asset; the
+  kernel file cannot as built, because the outer Linux and its firmware
+  are inside it.  The user-side provisioning script is upstream's
+  firmware step; Slate OS would add a packer.  Whether the boot loader
+  passes a larger ramdisk through (the way to keep firmware outside the
+  kernel file) is untested.
+- Nothing was pushed or published; Alpha 0.1 was not touched.
+
+### 2026-12-05, 17:00-17:40: the power probe on the iPad
+
+- Before it: the development computer's USB had to be restarted (a
+  stuck `usbmuxd` from 2026-12-01 held the bus; the owner rebooted).
+  Android was then started from the flash with the cable in, by
+  stopping the store's container first: "a cable, but no store on the
+  computer after 20 s", then the flash.  Boot completed, no crash.
+- `power-probe.sh 240`, cable out, 48 to 46%
+  (`ipad-runs/20261205-power/power-probe-1.txt`): screen on 455 mA;
+  asleep 436; Wi-Fi off 406; CPU1 offline 406; all of Android's
+  processes stopped 406.  The processors were 99.3% idle or more in
+  every phase; no wake lock was held.
+- **So the drain asleep is hardware left on, about 406 mA (1.5 W), and
+  not Android.**  Suspend-to-idle would save nothing as the drivers
+  stand.  POWER_MANAGEMENT.md has the table and what follows from it.
+- **The last phase broke Android**: after its processes were continued
+  the system server restarted every 11 s (keystore not registered; the
+  service manager had been restarted, cause not found, the kernel log
+  had wrapped: `dmesg-after-probe.txt`).  `setprop ctl.restart keystore`
+  ended it after about nine minutes of looping; Wi-Fi was switched back
+  on by hand.  The phase is now opt-in.
+- Left as found: both cores online, screen timeout 60 s, Wi-Fi
+  connected, the store's container running again.
+
+### 2026-12-05, 18:00-20:45: the GPU powered down when idle; the panel, the ports, Wi-Fi
+
+- By hand first, on the running tablet (cable in, the gauge's charging
+  current, A against B in rounds): the GPU's power gates off against on
+  about 72 mA; its clocks gating themselves against forced on about
+  50 mA; the firmware's "idle" command nothing.
+- **A mistake with a cost**: gating the audio block's clock by hand
+  froze the iPad. The owner reset it (Power and Home) and jailbroke
+  again. Nothing was written to the flash; the Android session was
+  lost. The helper now refuses that gate.
+- The driver change (POWER_MANAGEMENT.md, section 7):
+  `apple_sgx.idle_off_ms` and `apple_sgx.clock_mode=2`, set for the
+  Android edition in `devices/a5/cascadia`. Files:
+  `devices/a5/patches/files/drivers/gpu/drm/apple-sgx/apple_sgx.h`,
+  `apple_sgx_hw.c`, `apple_sgx_drm.c`.
+- Started on the iPad from the cable (`ipad-boot.sh`, the owner
+  pressed Home): powered down 4.5 s into the start; Android up, no
+  crash. The owner reported no picture: the backlight was at 80 of
+  2047 (Android's dimmed level); raised, the picture was there.
+- Tests, all passed: the game opened and closed 10 times; 10
+  sleep/wake cycles with the game in front; a 480p clip after 10 more
+  cycles at 30.3 frames a second with none dropped; the game's frame
+  rate the same with automatic clock gating (29.3 against 29.5).
+- Asleep, by hand: the stream to the panel stopped, the link's clock
+  stopped, the panel's supply off and on again: nothing measurable.
+  The unused ports' clocks off: nothing. **UART5 is the battery
+  gauge's**; gated, the gauge stopped answering until it was put back.
+- Wi-Fi: Android's own sleep policy did not switch it off in a minute
+  asleep with the cable in. Settings put back as found.
+- **Not done**: the measurement with the cable out; touch after waking
+  (the owner); a start with the rebuilt bundle that has `clock_mode=2`
+  as its default (built 19:48, not yet started); installation on the
+  flash. The tablet's flash still holds the Alpha 0.2 splash build.
+- Nothing was pushed. Branch `iphone4s-n94` was not touched.
+
+### 2026-12-05, 20:45-22:00: the performance state; the display's gate; a session lost to the touch driver; USB
+
+- The power manager's performance states (POWER_MANAGEMENT.md, 8):
+  state 5 against the boot loader's state 2 saves about 16 mA and
+  changes no processor speed. The display controller's gate found
+  (`0x3f101064`, `0x3f10105c`): about 10 mA with the panel link.
+- **A mistake with a cost**: the touch driver unbound and bound again
+  to measure the digitizer. The driver has no remove; the bind failed
+  and corrupted the kernel's misc-device list; a processor looped in
+  `misc_open`; `slate-android stop` hung at unmounting `/data` (nothing
+  was left unwritten: no dirty pages). The measurement with the cable
+  out, which had just been started, could not run.
+- On the session already lost: the USB controller's clocks stopped for
+  8 s with the cable in. The link did not return. The owner reset the
+  tablet by hand.
+- Fixed and built (bundle 4da5bc1b, 21:50), **not yet started on the
+  iPad**: `apple-z2.c` gets a remove and can no longer be unbound by
+  hand; `apple-pmu-wled.c` gets the standby hook (performance state 5
+  while the backlight is at 0), switched on for the Android edition
+  with `apple_pmu_wled.standby=1`.
+- `android/power/standby-probe.sh` and `pm.c`: the cable-out run, one
+  phase a block. Written; it has not yet run to the end.
+- The iPad is in iOS, not jailbroken. Its flash still holds the
+  Alpha 0.2 splash build.
+
+### 2026-12-06, 08:00-09:20: the cable test, the cable-out measurement, storage checks, image scan
+
+The iPad now has the iocaste untether (installed by the owner): iOS
+starts jailbroken, and the hand-over daemon runs at **every** start. The
+`stay-in-ios` flag was set throughout and iOS stayed each time.
+
+- **Bundle 4da5bc1b started from the cable** (Home pressed by the owner).
+  The touch fix and the standby hook run: 25 of 25 sleep/wake cycles, a
+  tone and a GPU start while dark, video unchanged afterwards, the
+  digitizer off and on six times through `z2-boot`, touch events after.
+  POWER_MANAGEMENT.md section 9.
+- **Cable out, 21 minutes** (`standby-probe.sh`, first run to the end):
+  378 mA as Alpha 0.2 runs, 275 mA with the two changes, 114 mA with
+  everything tried. The panel is about 150 mA of the rest, and my hand
+  sequence did **not** bring it back on: the screen stayed black until
+  the restart, and the owner waited 25 minutes for a picture I had
+  promised. The probe's header now says so.
+- A second iOS device on the same computer made `usbmux.py` pick the
+  wrong one. It now takes `IOS_UDID` or `IOS_USB_PRODUCT`; the two iPad
+  scripts ask for product `0x129f`.
+- Storage, read-only on the iPad plus the emulator:
+  STORAGE_ARCHITECTURE.md section 11.7. The test file on Data is still
+  there.
+- `android/scripts/image-scan.py`: the scan of an image before it is
+  given away. The store's image and a rebuilt one are clean. The rebuilt
+  one carries `/vendor/etc/NOTICE.mesa.txt` (`android/gpu/notice.sh`).
+  **The store's image was not replaced**: it is the one on the iPad.
+- `android/ios/launcher/`: a home-screen icon for a one-off start,
+  beside the daemon. Written and tested against stand-ins on the
+  computer; **not installed**.
+- Not installed on the iPad's flash: the new kernel. Not published:
+  anything. The iPad is in iOS, jailbroken, flag set, its flash holding
+  the Alpha 0.2 splash build of 2026-12-04.
+
+### 2026-12-06, 09:25-09:50: the tested kernel on the flash; the launcher installed
+
+With the owner's approval, after the cable test and the cable-out run.
+
+- **Kernel.** `ios-standalone.sh kernel-install` (new): `/kernelcache`
+  alone, written by iOS, read back and compared (sha256 `4b00d5b4...`,
+  the container around bundle 4da5bc1b). The loader, device tree,
+  ramdisk and `linux` command are the files of 2026-12-04, untouched;
+  the patched loader was not rebuilt. The kernel it replaced (Alpha 0.2
+  splash, sha256 `eefa38f9...`) is kept on the computer
+  (`SlateAndroid/kernel-keep/`) and on the iPad
+  (`/private/var/slate-recovery/`); `kernel-restore` puts it back from
+  the iPad's own copy.
+- The kernel has no panel power-off in it: the standby hook's only bit
+  is the performance state.
+- **Launcher.** `launcher-install`: the icon, `slate-launch`, its launch
+  daemon (loaded). `launcher-test` on the iPad: a request while switched
+  off and a request withdrawn in the 15 s were both refused under
+  launchd. iOS's home-screen record lists the icon.
+- `stay-in-ios` stays set: no start by itself; the icon is the only way
+  in without a computer.
+- **Not yet seen: the tap.** Whether iOS starts the icon's script,
+  whether the instructions stay up, and the first start of the new
+  kernel from the flash all wait for the owner's hands. Until then
+  "installed" is all that can be said of either.
+
+### 2026-12-06, 10:03: Slate OS started from the icon, on the new kernel from the flash
+
+Record: `ipad-runs/20261206-launcher/` (the watcher's lines; the kernel
+log, private).
+
+- The owner tapped the Slate OS icon. 10:02:59 the helper logged
+  "handing over to Slate OS"; 10:03:05 the iPad left USB; the owner
+  pressed Home; **10:03:19 Linux answered, 8 s after its start**; Android
+  had finished starting at 48 s. The owner: "it booted from the ios home
+  screen really fast".
+- So iOS 9.3.5 does start an app whose program is a shell script, and
+  the request reaches the root helper. The stay flag was set the whole
+  time: the icon is a start for one tap, as intended.
+- The kernel that started is the one installed an hour earlier
+  (`#36`, built 2026-12-05 11:50 UTC; `apple_pmu_wled.standby=1`; no
+  `bind`/`unbind` on the touch driver). No kernel warning.
+- **What this start was not:** the cable was in, so Android's store came
+  from the computer ("store: the computer, on the cable"), not from the
+  iPad's flash. The new kernel with the store on the flash, cable out,
+  has not been seen yet.
+- Not yet known: what the launch picture did on the glass (whether the
+  instructions stayed up for the 15 s), and Home as a cancel.
+
+### 2026-12-06, 10:06-10:12: the icon refused nine taps after a restart (my rule), fixed
+
+- The owner restarted the iPad (iOS up 10:06:19) and tapped the icon
+  nine times between 10:07 and 10:09. Each time the helper logged
+  "handed over N s ago and iOS is back: staying this time" and did
+  nothing. The owner: "it wont boot slate".
+- Cause: `slate-launch` had copied the daemon's ten-minute rule. For
+  the daemon that rule stops a loop of starts nobody asked for. For the
+  icon it refuses the very thing the owner asked for, and shows nothing
+  on the screen to say so.
+- Fix: the rule is out of `slate-launch`. A tap cannot repeat by itself
+  (the request is removed before the loader runs and ignored after 60
+  s), and "one loader for each start of iOS" stays. Four stand-in cases
+  on the computer; then only that one file replaced on the iPad, read
+  back and compared. `slate-handover` not touched; stay flag set.
+- Still a weakness: a refusal is invisible. The icon's program is a
+  shell script and cannot draw. If the helper stays in iOS (busy,
+  switched off, second loader in one iOS start) the owner sees the
+  instructions and then the home screen again, with the reason only in
+  the log.
+- **After the fix:** the owner's next tap, 10:12:33 "handing over to
+  Slate OS" (9 min 34 s after the first start, so the old rule would
+  have refused it), the iPad off USB at 10:12:41, Linux answering at
+  10:12:55 on the same kernel. Cable in: store from the computer.
+  Record: `ipad-runs/20261206-launcher/launch-watch-2.txt`.
+
+### 2026-12-06, 10:22-10:26: refused again, this time "iOS is busy"; the wait lengthened
+
+- The owner restarted the iPad (iOS up 10:22:10) and tapped about a
+  minute later. The helper waited its 125 s for the load to fall under
+  3.0, saw 6.6, logged "iOS is busy ... staying" at 10:25:17 and did
+  nothing. The owner: "still wont boot".
+- The rule itself has a reason (a loader run at load 10 hung the wake on
+  2026-12-03), but 120 s of patience was my guess and too short: iOS
+  needs four to five minutes after a restart here. The daemon waits up
+  to 480 s; the launcher now does too. Only `slate-launch` replaced on
+  the iPad, read back and compared.
+- Consequence for the owner: a tap soon after a restart is answered
+  late (the screen goes dark by itself up to eight minutes later), not
+  refused. Still nothing on the screen says so.
+
+### 2026-12-06, about 10:29: started from the icon with the cable out (owner's report)
+
+- The computer saw the iPad leave USB at 10:28:53 and nothing after:
+  the cable was out. Everything below is the owner's report, **not read
+  by the computer.**
+- The owner: "its unplugged booting linux", then "about 18 seconds from
+  android screen to hopme screen". So the new kernel, started from the
+  icon, reached Android's home screen with the store on the iPad's own
+  flash.
+- The owner held the power button "while it was in the slate booter".
+  What that did is not known; the start went on.
+- Not yet known: the whole time from tap to home screen, touch and
+  Wi-Fi in this session, the kernel log. The log is in memory only and
+  is lost at a restart: it has to be read with the cable in before the
+  iPad is restarted.
+
+### 2026-12-06, 10:31: the cable-out start read by the computer: verified
+
+The owner plugged the cable in at 10:31:27 with the session still
+running (Linux up 105 s then). Record:
+`ipad-runs/20261206-launcher/` (`launch-watch-3-cable-out.txt`; kernel
+log and logcat, private).
+
+| | |
+|---|---|
+| kernel | `#36`, the one installed at 09:32 (bundle 4da5bc1b) |
+| store | "no computer on the cable" at 4.5 s; "the tablet's own flash (System:/slate)" at 11.2 s |
+| flash reader | 1937 block groups by their tables, 7 page by page; read-only as before |
+| splash to boot animation | 20.0 s after the kernel |
+| Android's boot completed | 44 s after its init, **56 s after the kernel** |
+| the owner's own figure | "about 18 seconds from android screen to hopme screen" |
+| kernel warnings | 0 |
+| touch | 139 interrupts by 10:32; the owner had opened Wi-Fi settings by hand |
+| Wi-Fi | connected; 2 of 2 pings to the internet answered |
+| power button under Linux | 0 interrupts: the owner's hold happened before Linux started (in iOS or under the loader) and left no trace here |
+
+So: tap on the icon in iOS, Home once, and Slate OS runs from the
+iPad's own flash on the new kernel with no computer. The stay flag is
+still set; a restart returns to iOS.
+
+Not measured: the time from the tap to the kernel's start (it depends
+on how long iOS takes to settle), and the standby current of this
+kernel in a flash session.
+
+### 2026-12-06, 10:35-11:07: standby of the installed kernel, a flash session, cable out
+
+- The owner slept the iPad and pulled the cable for 28.8 minutes
+  (10:37:45 to 11:06:31 by the log). Mean 296 mA, median 276 mA, no
+  kernel warning; the details and what they do not show are in
+  POWER_MANAGEMENT.md section 10.
+- The same session shows the flash only through a read-only block
+  device with a read-only mount, and no MTD device.
+- Meanwhile, on the computer: the three publications (draft pull
+  request 2 and issue 3 at iphone-android, issue 81 upstream), the
+  native launcher written, built and its helper tested with stand-ins,
+  the draft of ALPHA_0.2.md.
+
+### 2026-12-06, 11:26-11:40: the native launcher on the iPad, dry runs only
+
+iOS back at 11:25 (the owner restarted it); `stay-in-ios: staying`.
+
+- `launcher2-install`: the app, signed on the iPad with `ldid -S`, its
+  helper and launch daemon, beside the first launcher, which was not
+  touched. Started from the shell the program loaded, bound its
+  libraries and ran: **the one-object linker's output works on iOS
+  9.3.5.**
+- The owner opened it: "it has slate OS and ready checks and a launch
+  button". The app's own picture of its screen
+  (`ipad-runs/20261206-launcher2/snaps/snap-00.png`) shows the title,
+  edition, "Alpha 0.2 · Launcher 2.0", four green rows (installed with
+  the kernel's date, session ready, iOS settled with its load, battery
+  100% charging), the button and "Ready".
+- With the root-only dry-run flag set the owner tapped through it:
+  a full run ended at "Dry run ... Nothing was started"; Cancel
+  cancelled after 1 s; leaving the app with Home cancelled after 2 s.
+- **One start was wrongly withdrawn** ("the app went away after 0 s")
+  with the app open. Cause, found when the re-test also went wrong: the
+  stand-in heartbeat loop of my first `launcher2-test` was still running
+  on the iPad nine minutes later (ending the ssh session does not end
+  it). Its truncate-then-write of the heartbeat file left the file empty
+  for a moment every second, and the helper read it then. The same loop
+  kept the file fresh when no app was open, so a start "with no app in
+  front" ran to the (dry) hand-over. **Had the dry-run flag not been set,
+  that case would have started Slate OS during a test.** The flag did
+  what it is for.
+- Changes: the test's loop stops on a stop file, writes atomically, and
+  the test checks that none is left; the app writes its heartbeat and
+  cancel files by rename; the helper takes an unreadable heartbeat for
+  gone only the third time running; a cancel carries the request's
+  number and one for another request is ignored.
+- `launcher2-test` after the changes, on the iPad: check ready; start
+  with no app withdrawn; cancel after 4 s; a cancel for another request
+  ignored, then the right one honoured; an uncancelled start to the dry
+  run after 9 s. No loop left.
+- Not yet done: the owner's taps on the corrected app; a real start
+  with it.
+- 11:40-11:41, the owner's taps on the corrected app, dry-run flag
+  set: Cancel cancelled after 1 s; leaving with Home cancelled after
+  2 s; an uncancelled start went Asking, Preparing, Starting and ended
+  "Not started: Dry run". The app's pictures of each state:
+  `ipad-runs/20261206-launcher2/sheet-2.png`. Dry-run flag removed at
+  11:42 for the real starts.
+
+### 2026-12-06, 11:45-12:05: three starts with the native launcher, cable out: 3 of 3
+
+Dry-run flag off. Each time: the owner restarted into iOS (starts 2 and
+3), pulled the cable, tapped Launch Slate OS in Slate Launcher, pressed
+Home when the screen was dark, and put the cable back at Android's home
+screen, where the computer read the session's own log. Records:
+`ipad-runs/20261206-launcher2/start-N-summary.txt` (kernel logs beside
+them, private).
+
+| start | Linux began (about) | store | splash to animation | boot completed after the kernel | kernel warnings | at the read |
+|---|---|---|---|---|---|---|
+| 1 | 11:45:58 | the iPad's flash | 19.8 s | 59 s | 0 | home screen in front, touch interrupts, internet answering |
+| 2 | 11:54:00 | the iPad's flash | 19.0 s | 55 s | 0 | the same |
+| 3 | 12:03:21 | the iPad's flash | 19.3 s | 60 s | 0 | the same |
+
+- The kernel in all three: `#36`, the one installed at 09:32. The flash
+  reader's block device read-only in all three.
+- Not read yet: the iOS side of starts 2 and 3 (how long the launcher
+  waited for iOS to settle after each restart). It is in iOS's own log
+  and will be read when the iPad is next in iOS.
+- The first launcher was not used and is still installed.
+
+### 2026-12-06, 12:05-12:25: Alpha 0.2 staged for release, and built from a fresh clone of the staged copy
+
+Nothing published. The public repository's clone (`/mnt/development/SlateOS`)
+was not touched: `publication/prepare.sh` wrote the tree into
+`publication/staging-alpha-0.2/`, and it was laid over a private clone
+there (branch `alpha-0.2-staging`, pushing disabled): 40 files added, 19
+changed against the public main.
+
+- **Scan of every blob and commit** (`finalscan.py`): no kind of hit that
+  Alpha 0.1's audit had not already looked at, and no new file among
+  them. The tool had asked "the iOS device on the cable" for its
+  identifiers, which today was the iPod; it now names the iPad by USB
+  product and reads the other devices' identifiers from their saved
+  files. **The iPad was in Slate OS, so its identifiers were not among
+  the needles: to be repeated with the iPad in iOS.**
+- **Build from a fresh clone of the staged copy**
+  (`clonetest/verify-alpha02.sh`, results in `results-alpha02.txt`):
+  `fetch-upstream.sh`, the UI's tests and build, the flash tools, the
+  kernel source, root file system and the Android edition's boot bundle
+  (4.5 minutes), and the launcher (built in the container with no
+  network: **byte for byte the prebuilt one in the repository**) all
+  exit 0.
+- **Android and Mesa were built incrementally, not from nothing**: in
+  the trees the Alpha 0.1 clone test had built from nothing on
+  2026-12-04. Twelve patches were in already, the one new patch
+  (libhardware 0002) applied, and the build took 4 minutes. The image:
+  1396 files in `/system`, **1394 byte for byte those of the development
+  image**; the other two are `build.prop` (build date) and `bin/adbd`,
+  as on 2026-12-04. Mesa's notice is in it.
+- **Image scan** of that image and its ramdisk (`image-scan.py`, with
+  the private patterns): clean.
+- Not run in the clone: `./cascadia k93 firmware` (Apple's firmware
+  files), a boot of the clone's image.
+- Documents for the release: INSTALL.md B.6, RECOVERY.md,
+  IOS_MODIFICATIONS.md rows 18-28; the public README, roadmap and
+  security document (the launcher's root helper acts on a request any
+  app of the ordinary user could write; an untether widens the
+  jailbreak's own exposure); draft notes
+  `publication/release-notes-v0.2.0-alpha.md`.
+
+### 2026-12-06, 12:51-13:00: the iOS side of the three starts; the scan with the iPad's identifiers
+
+The tablet had stood at Android's home screen untouched for 47 minutes
+(touch interrupt count unchanged since the read at 12:05), so it was
+restarted into iOS over the cable (`slate-android stop; reboot`). iOS
+answered 77 s later; "stay-in-ios: staying".
+
+The helper's lines in iOS's log, and the app's own pictures of the third
+start (`ipad-runs/20261206-launcher2/snaps3/`, `sheet-3.png`):
+
+| start | iOS up since | the helper |
+|---|---|---|
+| 1 | 11:25 | "iOS calm after 9 s", handed over 11:44:15 |
+| 2 | 11:50 | "iOS calm after 85 s", handed over 11:53:44 |
+| 3 | 12:00 | **the owner tapped Cancel 2 s into the wait** ("cancelled after 2 s (cancel button)", the app shows "Cancelled. Nothing was started."), tapped Launch again; "iOS calm after 108 s", handed over 12:02:56 |
+
+- So the wait after a restart, its counter and explanation, a real
+  Cancel in a session that could have started, and a second request
+  after it have all been seen on the iPad, not only in dry runs.
+- Seen in the pictures and left as it is: the "iOS activity" line keeps
+  the load from before the tap while a start is pending (the text under
+  the status shows the current one).
+- `debug-snapshot` and the app's 21 pictures removed from the iPad
+  (explicit paths; copies on the computer).
+- **The publication scan repeated with the iPad's identifiers** (18
+  identifiers of the three devices among the patterns), on the staged
+  copy with the documents of 12:25: the same kinds of hit in the same
+  files as Alpha 0.1's audit; none of the iPad's, the iPhone's or the
+  iPod's identifiers, no Wi-Fi name or key.
+
+### 2026-12-06, 13:05-13:15: approved for publication as v0.2.0-alpha
+
+The owner approved the publication as an experimental pre-release, with
+the untether mention kept, the first launcher kept installed as a
+fallback, credits, and the untested recovery procedures spelt out.
+
+- `launcher-off` exercised before the documents relied on it (dry-run
+  flag set for the test): a check answers "switched off", a start
+  request is refused and logged; both flags removed again, and the
+  launcher reports ready.
+- ALPHA_0.2.md: no longer a draft; a summary, section 4 (recovery
+  procedures never exercised: `kernel-restore`, the four remove
+  commands, the full `dict-restore`, an iOS Update or Restore) and
+  section 6 (credits). RECOVERY.md section 7 says the same.
+- The first launcher stays on the iPad. No flash write, as before.
+

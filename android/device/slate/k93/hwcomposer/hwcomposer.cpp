@@ -104,6 +104,7 @@ struct k93_hwc {
     int dpi;
     uint32_t* back;                     /* width * height, bytes R G B x */
     bool blanked;
+    bool shown;                         /* a frame that was not all black reached the panel */
     bool all_gles;
 
     int gles_first, gles_last;          /* prepare()'s verdict for set() */
@@ -736,10 +737,30 @@ static void compose(struct k93_hwc* c, hwc_display_contents_1_t* list) {
     }
     const int64_t t1 = now_ns();
 
-    const uint8_t* src = (const uint8_t*)(c->back + (size_t)dirty.top * c->width + dirty.left);
-    uint8_t* dst = c->fb + (size_t)dirty.top * c->fb_stride + (size_t)dirty.left * 4;
-    for (int y = 0; y < dh; y++, src += c->width * 4, dst += c->fb_stride)
-        present_row(dst, src, dw, c->fb_bgr);
+    /*
+     * Until Android has something to show, the panel keeps what the boot
+     * left on it: Slate OS's splash (android/splash).  SurfaceFlinger
+     * composes an empty screen as soon as it is up, and the boot animation
+     * swaps one black frame seconds before it has loaded its first picture;
+     * that black in between looked like a hang.  So frames that are black
+     * all over are composed and not copied out, and the first one that is
+     * not goes out whole, over whatever was there.  After it, black is black.
+     */
+    int px = dirty.left, py = dirty.top, pw = dw, ph = dh;
+    if (!c->shown) {
+        const uint32_t* p = c->back;
+        const uint32_t* const end = p + (size_t)c->width * c->height;
+        const uint32_t rgb = 0x00ffffffu;                /* bytes R G B x, little-endian */
+        while (p < end && !(*p & rgb)) p++;
+        if (p == end) { c->frames++; c->unchanged_frames++; return; }
+        c->shown = true;
+        ALOGI("the first frame with a picture: the panel is Android's");
+        px = py = 0; pw = c->width; ph = c->height;
+    }
+    const uint8_t* src = (const uint8_t*)(c->back + (size_t)py * c->width + px);
+    uint8_t* dst = c->fb + (size_t)py * c->fb_stride + (size_t)px * 4;
+    for (int y = 0; y < ph; y++, src += c->width * 4, dst += c->fb_stride)
+        present_row(dst, src, pw, c->fb_bgr);
     const int64_t t2 = now_ns();
 
     c->frames++;

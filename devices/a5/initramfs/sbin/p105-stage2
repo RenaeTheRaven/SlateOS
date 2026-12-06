@@ -59,7 +59,18 @@ msg "P105: stage2 on $ROOTTYPE root"
 # /etc/cascadia-ui/boot-diagnostic (Settings > Security > Developer).  It
 # changes only what is shown: every recovery route is the same either way.
 splash() { :; }
-if [ -x /usr/local/bin/slate-splash ] && [ -x /usr/local/bin/cascadia-ui ] && [ ! -e /etc/cascadia/ui-boot-off ] &&
+if [ $ANDROID = 1 ]; then
+    # The Android edition's splash is running since stage 1 (initramfs/init).
+    # Its bar is the whole way to Android's own boot animation, measured on
+    # the iPad: stage 2 is the part from 13 to 15 in a hundred, and one
+    # step ("base": this Linux, which only carries Android -- the sections
+    # below are named for the Linux edition, and half of them do nothing
+    # here).  /run is a new filesystem, so the state file is written again.
+    if pidof slate-splash >/dev/null 2>&1; then
+        splash() { echo "$((13 + $1 / 35)) base" > /run/slate-splash.new 2>/dev/null && mv -f /run/slate-splash.new /run/slate-splash; }
+        splash 0 base
+    fi
+elif [ -x /usr/local/bin/slate-splash ] && [ -x /usr/local/bin/cascadia-ui ] && [ ! -e /etc/cascadia/ui-boot-off ] &&
    ! { [ -x /usr/local/bin/desktop-labwc ] && [ ! -e /etc/cascadia/desktop-boot-off ]; }; then
     if grep -qw slate.diag /proc/cmdline || [ -e /etc/cascadia-ui/boot-diagnostic ] ||
        /usr/local/bin/slate-splash --check-diag; then
@@ -408,6 +419,8 @@ if [ $ANDROID = 1 ] && [ -x /usr/local/bin/slate-android ]; then
     else
         setsid /usr/local/bin/slate-android boot >/tmp/slate-android.log 2>&1 </dev/null &
         msg "P105: Android starting (/tmp/slate-android.log)"
+        # the splash's steps are the launcher's from here on
+        splash() { :; }
     fi
 fi
 

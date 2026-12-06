@@ -115,9 +115,20 @@ FUSE, Android's network permissions, device-mapper + dm-crypt), two kernel
 patches of Android's own (`patches/tree/0008` ashmem, `0009` paranoid
 network), Android's boot arguments in the device tree
 (`androidboot.hardware=k93 androidboot.selinux=permissive
-slate.edition=android loop.max_part=7`), and `android/target/slate-android`
+slate.edition=android loop.max_part=7 apple_sgx.idle_off_ms=3000
+apple_sgx.clock_mode=2 apple_pmu_wled.standby=1`: the last three are
+power saving, POWER_MANAGEMENT.md sections 7 and 8), and `android/target/slate-android`
 in the image in place of the LVGL shell.  Output:
 `devices/a5/output/staging-bundle.bin`.
+
+Since Alpha 0.2 the bundle also carries **the boot splash**
+(`android/splash/`, [its README](android/splash/README.md)): the bundle
+build makes it with `android/splash/build.sh` (python3 with PIL for the
+texts, the port's container for the compiler).  `SLATE_SPLASH=off` builds
+a bundle without it; `SLATE_SPLASH_DIR=` takes one already built.  The
+splash is only seamless with an Android image from the same source: the
+image's `hwcomposer.k93` and `gralloc` leave the splash on the panel until
+Android has a picture (section 1's build; `android/patches/hardware/libhardware/0002-*`).
 
 Two more things belong to the Android edition's bundle since 2026-12-04:
 

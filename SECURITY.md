@@ -15,6 +15,19 @@ or data that matter, or for content you do not trust.
   installed: change iOS's default root password.
 - The development link's SSH key is the builder's own; nothing here ships a
   shared key or password.
+- **The launcher (Alpha 0.2) lets anything running as iOS's ordinary user
+  ask for a start.** Its helper runs as root and acts on a request file
+  that the ordinary user can write. The request carries one word and one
+  number, the helper takes nothing else from it, and it starts only the
+  boot files root installed; but on a jailbroken iOS any app could write
+  that file and restart the iPad into Slate OS (once for each start of
+  iOS). `launcher-off` (RECOVERY.md section 2) switches it off.
+- With an **untethered** jailbreak, iOS is jailbroken from every start.
+  That is the jailbreak's own exposure, not Slate OS's, and it is larger
+  than a jailbreak applied by hand. Slate OS neither contains nor
+  installs an untether.
+- The launcher's program is signed on the iPad with an ad hoc signature
+  (`ldid -S`), which only a jailbroken iOS accepts.
 
 The detail is in `ANDROID_DEVELOPMENT.md` section 1.7 and, for the Linux
 edition, `ui/docs/SECURITY.md`.

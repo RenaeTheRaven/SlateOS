@@ -63,6 +63,10 @@ cmd_prepare() {
         say "the GPU driver from $MESA_OUT"
         mkdir -p "$AOSP/device/slate/k93/gpu/prebuilt"
         cp -a "$MESA_OUT/vendor/lib" "$AOSP/device/slate/k93/gpu/prebuilt/"
+        # Mesa's licence notice: AOSP's own collection does not know Mesa
+        [ -f "$MESA_OUT/vendor/etc/NOTICE.mesa.txt" ] || fail "no $MESA_OUT/vendor/etc/NOTICE.mesa.txt -- run android/gpu/notice.sh"
+        mkdir -p "$AOSP/device/slate/k93/gpu/prebuilt/etc"
+        cp "$MESA_OUT/vendor/etc/NOTICE.mesa.txt" "$AOSP/device/slate/k93/gpu/prebuilt/etc/"
     else
         say "no GPU driver in $MESA_OUT (android/gpu/build.sh): an image with software GL"
     fi

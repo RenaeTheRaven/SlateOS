@@ -1,0 +1,12 @@
+#!/bin/sh
+# The Slate OS icon.  Runs as the ordinary user: it can only ask.  The asking
+# is one small file; slate-launch (root, under launchd) decides.  While this
+# script lives, iOS shows the launch picture, which carries the instructions.
+# Ended before its 15 s are over (Home), it takes the request back.
+R=/var/mobile/Library/Slate/launch-request
+mkdir -p /var/mobile/Library/Slate
+trap 'rm -f "${R:?}"; exit 0' TERM INT HUP
+date +%s > "$R"
+sleep 15 &
+wait $!
+exit 0

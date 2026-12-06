@@ -1,0 +1,152 @@
+#!/bin/sh
+# slate-launch2 -- the root half of the native launcher (SlateLauncher.app).
+# launchd starts it (org.slateos.launch2.plist, WatchPaths) when the app has
+# written a request, and it then stays for two idle minutes so the next
+# request is answered at once.
+#
+# The app asks, shows and cancels; every rule is here:
+#   - Slate OS must be installed (/usr/bin/linux, /kernelcache, the store);
+#   - /var/mobile/Media/Slate/launcher-off switches every launcher off;
+#   - one loader for each start of iOS (shared with slate-handover and the
+#     first launcher: a second kloader in one iOS session panicked iOS on
+#     2026-12-03);
+#   - not while iOS is busy: the one-minute load under 3.0 for ten seconds
+#     running, waited for up to 480 s (a loader run at load 10 hung the wake);
+#   - the app must be in front the whole time: it rewrites launch2-alive
+#     every second, and a start stops when that is ten seconds old (or
+#     unreadable three times running: once is taken for a write in progress);
+#   - launch2-cancel, holding the request's number, withdraws that start at
+#     any moment before the loader runs.  A cancel for another request is
+#     removed and ignored.
+# For testing: while /var/root/slate-handover/dry-run exists (root's own
+# directory; the computer makes and removes it) everything runs as usual up
+# to the last line, where it says so and does not run the loader.
+# It does not read or change the stay-in-ios flag: that flag is about starts
+# nobody asked for, and those stay off.  It does not touch slate-handover or
+# the first launcher (slate-launch).
+D=/var/mobile/Library/Slate
+REQ=$D/launch2-request
+ALIVE=$D/launch2-alive
+CANCEL=$D/launch2-cancel
+STATUS=$D/launch2-status
+OFF=/var/mobile/Media/Slate/launcher-off
+STATE=/var/root/slate-handover
+LOG=/var/log/slate-handover.log
+LOADER=/usr/bin/linux
+DRY=$STATE/dry-run
+CALM=30
+STEADY=10
+PATIENCE=480
+log() { echo "$(date) launcher2: $*" >> $LOG; }
+load10() { l=$(sysctl -n vm.loadavg 2>/dev/null | sed -n 's/^{ \([0-9]*\)\.\([0-9]\)[0-9]* .*/\1\2/p'); echo "${l:-0}" | sed -e 's/^0*\([0-9]\)/\1/'; }
+tenths() { echo "$(($1 / 10)).$(($1 % 10))"; }
+
+facts() {
+    installed=0; [ -x $LOADER ] && [ -s /kernelcache ] && [ -s /slate/system.sfs ] && installed=1
+    off=0; [ -e $OFF ] && off=1
+    boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/^{ sec = \([0-9]*\),.*/\1/p')
+    used=0; [ -n "$boot" ] && [ "$(cat $STATE/boot 2>/dev/null)" = "$boot" ] && used=1
+    kernel=$(ls -l /kernelcache 2>/dev/null | sed -e 's/  */ /g' -e 's/^[^ ]* [^ ]* [^ ]* [^ ]* [^ ]* \([^ ]* [^ ]* [^ ]*\) .*/\1/')
+}
+
+# status STATE DETAIL [WAITED]
+status() {
+    {
+        echo "id=$id"; echo "state=$1"; echo "detail=$2"; echo "waited=${3:-0}"
+        echo "patience=$PATIENCE"; echo "load10=$(load10)"; echo "calm10=$CALM"
+        echo "installed=$installed"; echo "loader_used=$used"; echo "off=$off"
+        echo "kernel=$kernel"; echo "time=$(date +%s)"
+    } > $STATUS.new && mv $STATUS.new $STATUS
+}
+
+why_not() {
+    if [ $installed != 1 ]; then echo "Slate OS is not installed on this iPad (boot files or system image missing). It is installed from the computer."
+    elif [ $off = 1 ]; then echo "The launcher was switched off from the computer (launcher-off)."
+    elif [ $used = 1 ]; then echo "A start was already made since iOS started, and only one is allowed for each start of iOS. Restart the iPad, then try again."
+    fi
+}
+
+alive() {
+    a=$(sed -e 's/[^0-9]//g' -e q $ALIVE 2>/dev/null); n=$(date +%s)
+    if [ -z "$a" ]; then miss=$((miss + 1)); [ $miss -lt 3 ]; return; fi
+    miss=0
+    [ $((n - a)) -lt 10 ] && [ $((a - n)) -lt 10 ]
+}
+
+withdrawn() {
+    if [ -e $CANCEL ]; then
+        c=$(sed -e 's/ .*//' -e 's/[^0-9]//g' -e q $CANCEL 2>/dev/null)
+        r=$(sed -e 's/^[0-9]* *//' -e q $CANCEL 2>/dev/null); rm -f "${CANCEL:?}"
+        if [ "$c" = "$id" ]; then
+            status cancelled "Cancelled. Nothing was started." $waited; log "cancelled after $waited s ($r)"; return 0
+        fi
+        log "a cancel for another request (${c:-none}) removed"
+    fi
+    if ! alive; then
+        status cancelled "The launcher was closed while the start was pending, so it was withdrawn. Nothing was started." $waited
+        log "the app went away after $waited s: withdrawn"; return 0
+    fi
+    if [ -e $OFF ]; then
+        off=1; status refused "$(why_not)" $waited; log "launcher-off: staying"; return 0
+    fi
+    return 1
+}
+
+launch() {
+    waited=0
+    w=$(why_not)
+    if [ -n "$w" ]; then status refused "$w"; log "refused: $w"; return; fi
+    calm=0; miss=0
+    while :; do
+        withdrawn && return
+        l=$(load10)
+        if [ "$l" -lt $CALM ]; then calm=$((calm + 1)); else calm=0; fi
+        [ $calm -ge $STEADY ] && break
+        if [ $waited -ge $PATIENCE ]; then
+            status refused "iOS stayed busy for $PATIENCE seconds (load $(tenths $l), and a start needs it under $(tenths $CALM)). Nothing was started. Close other apps, wait a few minutes and try again." $waited
+            log "iOS is busy (load $l, in tenths) after $waited s: staying"; return
+        fi
+        if [ $calm -gt 0 ]; then status settling "" $waited; else status waiting "" $waited; fi
+        sleep 1; waited=$((waited + 1))
+    done
+    log "iOS calm after $waited s (load $l, in tenths)"
+    status handover "" $waited
+    sleep 3
+    withdrawn && return
+    if [ -e $DRY ]; then
+        status refused "Dry run: every check passed and Slate OS would have started now. Nothing was started." $waited
+        log "dry run: would hand over after $waited s"; return
+    fi
+    mkdir -p $STATE
+    date +%s > $STATE/last
+    [ -n "$boot" ] && echo "$boot" > $STATE/boot
+    log "handing over to Slate OS"
+    sync
+    # the loader as a child, for the reasons in slate-handover
+    ( trap '' HUP PIPE; exec $LOADER ) < /dev/null >> $LOG 2>&1 &
+    wait $!
+    rc=$?
+    used=1
+    status refused "The loader came back without starting Slate OS (status $rc). Restart the iPad before trying again." $waited
+    log "loader came back (status $rc): no hand-over"
+}
+
+handle() {
+    line=$(sed -e q "$REQ" 2>/dev/null); rm -f "${REQ:?}"
+    kind=$(echo "$line" | sed -e 's/ .*//')
+    id=$(echo "$line" | sed -e 's/^[a-z]* *//' -e 's/[^0-9]//g')
+    [ -n "$id" ] || return
+    facts
+    case "$kind" in
+        check)
+            w=$(why_not)
+            if [ -n "$w" ]; then status notready "$w"; else status ready ""; fi ;;
+        launch) launch ;;
+    esac
+}
+
+idle=0
+while [ $idle -lt 120 ]; do
+    if [ -s "$REQ" ]; then handle; idle=0; else sleep 1; idle=$((idle + 1)); fi
+done
+exit 0

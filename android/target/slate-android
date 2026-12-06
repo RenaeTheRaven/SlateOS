@@ -90,7 +90,21 @@ BATTERY_LOG=1
 [ -r "$CONF" ] && . "$CONF"
 
 say() { echo "slate-android: $*"; echo "slate-android: $*" > /dev/kmsg 2>/dev/null; }
-die() { say "$*"; exit 1; }
+# The boot splash (android/splash), when stage 1 started one: the step this
+# start has reached, as "PERCENT ID" in /run/slate-splash.  The percentages
+# are where each step fell between the splash's first frame and Android's
+# boot animation when the iPad started from its own flash (2026-12-04;
+# ANDROID_DEVELOPMENT.md), so the bar is at the place in the start, not at
+# a guess.  Nothing here when no splash runs (a start over ssh).
+SPLASH=""
+[ -e /run/slate-splash ] && pidof slate-splash >/dev/null 2>&1 && SPLASH=1
+SPLASH_AT=0
+step() {
+    [ -n "$SPLASH" ] || return 0
+    SPLASH_AT=$1
+    echo "$1 $2" > /run/slate-splash.new 2>/dev/null && mv -f /run/slate-splash.new /run/slate-splash
+}
+die() { say "$*"; step "$SPLASH_AT" failed; exit 1; }
 initpid() { [ -s $RUN/pid ] && kill -0 "$(cat $RUN/pid)" 2>/dev/null && cat $RUN/pid; }
 mounted() { awk -v d="$1" '$2 == d { f = 1 } END { exit !f }' /proc/mounts; }
 
@@ -132,6 +146,7 @@ flash_mount() {
     [ -b $FLASH_NBD ] || { say "no $FLASH_NBD"; return 1; }
     if [ "$(nbd_size $FLASH_NBD)" -le 0 ]; then
         mkdir -p $RUN
+        step 15 flash
         K93NAND_PIDFILE=$RUN/k93nand.pid setsid k93nand serve -n "${FLASH_NBD#/dev/nbd}" "$FLASH_PART" \
             >$RUN/k93nand.log 2>&1 </dev/null &
         n=0
@@ -163,7 +178,7 @@ store_pick() {
     if cable_up; then
         n=0
         while [ $n -lt "$STORE_WAIT" ]; do
-            if store_answers; then STORE_KIND=nfs; say "store: the computer, on the cable"; return 0; fi
+            if store_answers; then STORE_KIND=nfs; say "store: the computer, on the cable"; step 50 cable; return 0; fi
             n=$((n+4)); sleep 2
         done
         say "store: a cable, but no store on the computer after ${STORE_WAIT} s"
@@ -266,9 +281,12 @@ nbd_detach() {
 
 # The screen, the buttons and the Wi-Fi radio are Android's from here on.
 host_release() {
-    for p in cascadia-ui-session cascadia-ui slate-splash fbkeyboard p105-keys task-killer; do
+    for p in cascadia-ui-session cascadia-ui fbkeyboard p105-keys task-killer; do
         pkill -x "$p" 2>/dev/null
     done
+    # the Linux edition's splash goes; this edition's stays on the screen
+    # until Android's own animation is about to draw (guard)
+    [ -n "$SPLASH" ] || pkill -x slate-splash 2>/dev/null
     # The codec's master volume is the Linux edition's volume (its key
     # daemon, killed above, moves it) and boots 14 dB below full.  Android
     # has its own volume, in software, on top: so the master goes to its
@@ -340,6 +358,32 @@ guard() {
     tick=0; bad=0; restarts=0
     last=$(cat $SDIO_PAR/errors 2>/dev/null || echo 0)
     [ "$BATTERY_LOG" = 1 ] && battery_line > $RUN/battery.log
+    # The splash's last steps are Android's own: its storage daemon, its
+    # display service, and the boot animation's process.  When that one
+    # exists the splash is told to stop drawing and leave its picture: the
+    # animation's first frame comes a few seconds later and replaces it.
+    # (A minute at most; a splash still there after that ends by itself.)
+    if [ -n "$SPLASH" ]; then
+        # (one look at the process table each quarter of a second, for the
+        # next of the three only: they start in this order)
+        n=0; next=vold
+        while [ $n -lt 240 ] && initpid >/dev/null; do
+            if pidof $next >/dev/null 2>&1; then
+                case $next in
+                    vold) step 69 services; next=surfaceflinger ;;
+                    surfaceflinger) step 94 display; next=bootanimation ;;
+                    bootanimation)
+                        step 100 handover
+                        usleep 150000
+                        echo hold > /run/slate-splash.done
+                        say "splash: left to Android's boot animation $(cut -d' ' -f1 /proc/uptime) s after the kernel"
+                        break ;;
+                esac
+            else
+                usleep 250000; n=$((n+1))
+            fi
+        done
+    fi
     # the start, timed: until Android says its boot is complete (5 minutes
     # at most), and how much of the system image that took
     t0=$(cat $RUN/start-uptime 2>/dev/null || echo 0); n=0
@@ -416,8 +460,10 @@ start() {
     [ -e /dev/binder ] || [ -d /sys/module/binder ] || grep -qw binder /proc/misc 2>/dev/null \
         || die "this kernel has no binder: boot the Android edition's (CASCADIA_EDITION=android ./cascadia k93 build)"
     mkdir -p $RUN
+    step 53 memory
     zram_on
     store_pick
+    step 60 images
     store_mount || die "the store did not mount ($STORE_KIND)"
     echo "$STORE_KIND" > $RUN/store-kind
     [ -n "$DATA_KIND" ] || { DATA_KIND=image; [ "$STORE_KIND" = flash ] && DATA_KIND=ram; }
@@ -469,6 +515,7 @@ start() {
     # make an empty disk of its own where the link points.
     rm -f $A/data/misc/vold/virtual_disk $A/data/property/persist.sys.virtual_disk
 
+    step 63 android
     host_release
 
     # unshare -f: its child is PID 1 of the new PID namespace, and exec
@@ -523,6 +570,8 @@ stop() {
     mounted $ST && { umount $ST 2>/dev/null || umount -l $ST; }
     flash_umount
     rm -f $RUN/store-kind $RUN/data-kind $RUN/start-uptime $RUN/boot-time
+    # the splash left the screen in graphics mode for Android: text again
+    [ -x /usr/local/bin/slate-splash ] && /usr/local/bin/slate-splash --console 2>/dev/null
     for v in /sys/class/vtconsole/vtcon*; do
         grep -q "frame buffer" "$v/name" 2>/dev/null && echo 1 > "$v/bind" 2>/dev/null
     done
@@ -566,6 +615,7 @@ case "${1:-}" in
         lock
         # the computer may still be giving its end of the cable an address
         mkdir -p $RUN
+        step 14 store
         store_pick
         n=0
         if [ "$STORE_KIND" = nfs ]; then

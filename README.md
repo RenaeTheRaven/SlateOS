@@ -14,9 +14,27 @@ mainline-Linux port for Apple's A5, and comes in two editions:
 
 > **Status: pre-release.** Everything here was developed and tested on
 > **one** iPad 2 Wi-Fi (iPad2,1, K93AP) with iOS 9.3.5. The Android
-> edition is at [Alpha 0.1](ALPHA_0.1.md). It is a research project: expect
+> edition is at [Alpha 0.2](ALPHA_0.2.md), an experimental pre-release
+> (before it: [Alpha 0.1](ALPHA_0.1.md)). It is a research project: expect
 > rough edges, read [RECOVERY.md](RECOVERY.md) before you start, and do
 > not use it for accounts or data that matter.
+
+## New in Alpha 0.2
+
+- **Starts without a computer**: on an iPad whose jailbreak is
+  untethered (not part of Slate OS), a tap in iOS and one press of Home
+  start Android from the iPad's own flash. Three of three such starts
+  worked on the test iPad.
+- **A native launcher in iOS** with readiness and battery checks, live
+  status, the reason for any delay or refusal, and Cancel. Nothing
+  starts by itself.
+- **27% less standby current** (296 mA against about 406 mA, asleep
+  with Wi-Fi connected, measured over 29 minutes).
+- A boot splash, the GPU powered down when idle, a touch driver fix.
+
+What was verified, what was not, and which recovery procedures have
+never been exercised: [ALPHA_0.2.md](ALPHA_0.2.md). Credits: its
+section 6 and [NOTICE.md](NOTICE.md).
 
 ## Screenshots
 
@@ -26,6 +44,11 @@ Android edition, on the iPad (read from the tablet, 2026-12-03):
 |---|---|
 | ![All apps](gallery/android-alpha-0.1/01-all-apps.png) | ![Settings](gallery/android-alpha-0.1/02-settings.png) |
 | ![F-Droid](gallery/android-alpha-0.1/03-fdroid.png) | ![Shattered Pixel Dungeon, drawn by the GPU](gallery/android-alpha-0.1/04-shattered-pixel-dungeon-gpu.png) |
+
+The launcher in iOS that starts it (Alpha 0.2; the app's own picture of
+its screen, 2026-12-06):
+
+<img src="gallery/android-alpha-0.2/01-launcher.png" width="384" alt="Slate Launcher on iOS: readiness checks and the Launch button">
 
 Linux edition:
 
@@ -92,9 +115,13 @@ detail.
   Android keeps what it writes in memory, and it is gone at power-off. A
   flash driver that writes does not exist
   ([STORAGE_ARCHITECTURE.md](STORAGE_ARCHITECTURE.md)).
-- **Needs a jailbroken iOS, and a tap at every start.** The jailbreak used
-  is semi-untethered: after each restart of iOS it has to be applied again
-  by hand, and its exploit does not always succeed first time.
+- **Needs a jailbroken iOS, and a tap at every start.** With a
+  semi-untethered jailbreak, it has to be applied again by hand after
+  each restart of iOS, and its exploit does not always succeed first
+  time. With an untether (the test iPad's owner installed one; Slate OS
+  neither contains nor installs it) iOS starts jailbroken, and a start
+  is a tap in the launcher and one press of Home. Nothing starts by
+  itself.
 - **A start can fail.** The loader that hands over from iOS crashed iOS
   twice in about 18 runs; iOS restarts by itself and the start has to be
   made again ten minutes later. Four of the release's five test starts
@@ -102,7 +129,8 @@ detail.
   iOS was restarted ([ALPHA_0.1.md](ALPHA_0.1.md) section 4a).
 - **Nothing is drawn while it starts.** After the Home press the screen
   stays black for roughly half a minute, until Android's boot animation.
-  That is normal; a boot splash is planned for Alpha 0.2.
+  That is normal for Alpha 0.1. Alpha 0.2 draws a splash from early in
+  the start until Android's own animation.
 - **Security**: Android 8.1 at the December 2017 patch level with a 2017
   WebView, SELinux permissive, no verified boot, no encryption.
 - **No Google applications or services**, no Widevine, not a certified
@@ -139,7 +167,8 @@ repository, the tree cannot be completed from here: open an issue.
 
 | | |
 |---|---|
-| [ALPHA_0.1.md](ALPHA_0.1.md) | the release: what was verified for it, and what was not |
+| [ALPHA_0.2.md](ALPHA_0.2.md) | the current release: what is new, its validation gates, what was not verified |
+| [ALPHA_0.1.md](ALPHA_0.1.md) | the first release: what was verified for it, and what was not |
 | [BUILD_INSTRUCTIONS.md](BUILD_INSTRUCTIONS.md) | the AOSP image, the kernel and boot bundle, the GPU driver, the store; the emulator |
 | [INSTALL.md](INSTALL.md) | running it on the cable, and installing it to start on its own |
 | [RECOVERY.md](RECOVERY.md) | the way back from every step, up to restoring iOS |

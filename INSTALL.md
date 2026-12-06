@@ -42,13 +42,16 @@ models are untested.  RECOVERY.md is the way back from every step here.
 3. The iPad's screen goes dark after about a minute.  **Press Home
    once.**  (The loader leaves the iPad asleep; nothing shows that it is
    time.  The script says when.)
-4. **The screen stays black after the Home press** until Android's boot
-   animation: the kernel starts without text on the screen in this
-   release.  Roughly half a minute (the loader reads a 38 MB kernel, and
-   Android's own start begins 12 s after the kernel's; the whole of it
-   was not timed).  Then the launcher: about 40 s after the kernel, 96 s
-   the first time a new system image starts.  **Do not restart the iPad
-   in that time**; give it two minutes before deciding that it hangs.
+4. **After the Home press the screen is black at first**: the boot
+   loader is working and draws nothing.  Then, 2 s after the kernel
+   starts, **"Slate OS" with a bar and a line of text** that names the
+   step the start has reached (Alpha 0.2; `android/splash/README.md`),
+   then Android's boot animation, then the launcher: about 45 s after the
+   kernel.  The bar moves when a step is reached, so it stands still
+   while a step takes its time.  (Alpha 0.1 draws nothing until the
+   animation.)  **Do not restart the iPad in that time**; give it two
+   minutes before deciding that it hangs, and if it does, the line under
+   the bar says where.
 5. `adb connect 10.55.0.2:5555`; applications as in BUILD_INSTRUCTIONS.md
    section 6 (F-Droid; Aurora Store for Google Play's free applications).
 
@@ -106,8 +109,12 @@ removed.
    ```
    Android should come up with the cable pulled.  With the cable in and
    the computer's store running, the tablet takes the computer's store
-   instead (`slate-android status` says which); pull the cable before
-   Home, or stop the store, to see the flash start.  If it does:
+   instead (`slate-android status` says which); to see the flash start,
+   stop the store, or have the cable out **before** the hand-over (the
+   daemon's, step 5: pull it before the jailbreak tap).  Pulling it at the
+   black screen is easy to get wrong, and pulling it after the Home press
+   takes the computer's store away under a starting Android, which then
+   waits for the cable.  If it does:
 
    **Replacing an installation** (a new image or kernel, later): System is
    nearly full by then (10 MiB free on the test iPad), so
@@ -129,7 +136,54 @@ removed.
    android/scripts/ios-standalone.sh handover-test
    ```
 
-**Every start from then on:**
+6. **The launcher (Alpha 0.2).** An app on the iOS home screen that
+   starts Slate OS when you ask, shows why it is waiting, and can be
+   cancelled.  It needs `ldid` on the iPad (jailbreaks bring it), and
+   its program is in the repository already built
+   (`android/ios/native-launcher/`, which also says how it is built).
+
+   ```bash
+   # iOS, jailbroken, on the cable
+   android/scripts/ios-standalone.sh hold               # nothing starts by itself from here on
+   android/scripts/ios-standalone.sh launcher2-install
+   android/scripts/ios-standalone.sh launcher2-test     # check, cancel and a dry run; nothing is handed over
+   ```
+
+   **With an untethered jailbreak, do `hold` first and leave it.**  iOS
+   then starts jailbroken, the hand-over daemon of step 5 runs at every
+   start of iOS, and only the `stay-in-ios` flag that `hold` sets keeps
+   it from handing over each time.  The launcher does not read that
+   flag: with it set, a start happens when you tap Launch and at no
+   other time.  This is how the test iPad is set up.
+
+**Every start, with the launcher** (seen on the test iPad: three of
+three, 2026-12-06):
+
+1. Switch the iPad on.  iOS starts; with an untether it is jailbroken
+   already, otherwise Carbon -> Jailbreak first (with `hold` set).
+2. Open **Slate Launcher**.  Four lines say whether Slate OS is
+   installed, whether this iOS session can still start it (one start
+   for each start of iOS), how busy iOS is, and the battery (no start
+   below 10% unless charging).
+3. Tap **Launch Slate OS** and keep the app open.  Soon after iOS has
+   started it says "Waiting for iOS to settle" with a counter: a few
+   minutes as a rule, 8 at most, and then it says why it gave up.
+   **Cancel**, or leaving the app, withdraws the request as long as the
+   loader has not run.
+4. "Starting Slate OS", and the screen goes dark: **press Home once**,
+   then leave it alone, as in step 4 below.  Android's home screen was
+   there 55-60 s after the kernel started.
+
+**Replacing the kernel alone** (Alpha 0.2), when the image has not
+changed:
+
+```bash
+android/scripts/ios-standalone.sh kernel-install     # the installed kernel is kept on the computer and on the iPad first
+android/scripts/ios-standalone.sh kernel-restore     # puts the kept one back (not yet exercised on the test iPad)
+```
+
+**Every start without the launcher** (Alpha 0.1's way; semi-untethered
+jailbreak, `go` set):
 
 1. Switch the iPad on (iOS starts).
 2. Open **Carbon**, tap **Jailbreak**.
@@ -145,12 +199,16 @@ removed.
    is black, **press Home once.**  The lock screen means it was
    auto-lock: unlock and go on waiting.  A screen that **stays black**
    after the press means the hand-over: Slate OS is starting.
-4. **Leave it alone.**  Nothing is drawn until Android's boot animation,
-   roughly half a minute after the Home press (this release's kernel
-   starts without text; a boot splash is planned for Alpha 0.2).  The
-   launcher is there about 70 s after the press.  Holding Power + Home in
+4. **Leave it alone.**  The screen is black while the boot loader works
+   (some seconds; it was not timed apart from the press).  Then **"Slate
+   OS" with a bar and a line of text** (Alpha 0.2): the line names the
+   step, and the longest one, "Reading the tablet's storage", takes six
+   seconds with the bar standing still.  About 20 s after the splash
+   appears Android's boot animation replaces it, and the launcher is
+   there about 57 s after the kernel started.  Holding Power + Home in
    that time restarts into iOS and the start is lost; give it two minutes
-   before deciding that it hangs.
+   before deciding that it hangs.  (Alpha 0.1 draws nothing between the
+   press and the animation, roughly half a minute.)
 
 **When a start fails.**  Three things can go wrong before Slate OS runs,
 and iOS is there after each:
@@ -174,9 +232,10 @@ and iOS is there after each:
 
 To stay in iOS instead: don't tap Jailbreak, or see RECOVERY.md section 2.
 
-**Not in this release**: starting without the tap (a future milestone,
-on hold: STANDALONE_INSTALL_PROPOSAL.md section 8; nothing of it is
-installed), and keeping what Android writes.
+**Not in this release**: starting without a tap (a future milestone,
+on hold: STANDALONE_INSTALL_PROPOSAL.md section 8; with an untether the
+daemon could do it, and the release keeps it switched off), and keeping
+what Android writes.
 
 ## C. What to expect
 

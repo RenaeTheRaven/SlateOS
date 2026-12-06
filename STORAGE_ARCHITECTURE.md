@@ -863,6 +863,51 @@ flash.
 simulation.  That work did not start: section 12 says why, and what
 whoever resumes it will need.)
 
+### 11.7 A container in ranges that iOS reserved (iPad read-only, then emulator; 2026-12-06)
+
+The owner asked whether iOS could allocate Android's data image and what
+Linux would then need. The research note is
+`/mnt/development/SlateAndroid/review/IOS_MANAGED_STORAGE_RESEARCH.md`;
+this is what was measured.
+
+**On the iPad, in jailbroken iOS, nothing installed.** One test file of
+1 GiB on Data (`/private/var/slate-test/container.img`, the approved
+cost; still there):
+
+| | |
+|---|---|
+| written by iOS with plain `dd` | 18.9 MB/s |
+| its block ranges, read through iOS's raw device and the file system's own tables (`ipad-runs/20261206-storage/hfsx.py`; only the entries on the path to our file are read) | **15 ranges**, 1 MiB to 354 MiB, spread over 1.21 GiB |
+| the same list after a restart of iOS with a 40-minute Slate OS session in between | **identical** |
+
+**In the emulator, synthetic data** (`android/storage/range-test.sh`,
+`dmrange.c`, `guest-range.sh`, `cutlog.py check --ranges`): those 15
+ranges at a quarter of their size on a 312 MiB volume of random bytes,
+ext4 inside them through one mapped device, a clean/dirty marker in the
+container's first 1 MiB, two sessions.
+
+| run | writes outside the ranges | cuts | disk wrong |
+|---|---|---|---|
+| ordered | 0 of 3,272 | 148 | **0** |
+| volatile | 0 of 3,272 | 148 | **0** |
+| every position around the marker changes, both models | | 50 | **0** (marker "clean" 5 times, each on a file system needing no repair) |
+| *control:* one range withheld from the list | 1,327 reported | 6 | 6 |
+| *control:* marker set to clean 40 operations early | 0 | 148 + 148 | **15 + 15** ("the marker says clean and the file system needs repair") |
+
+"Wrong" here adds three conditions to section 11.3's: a byte outside the
+ranges differs from the volume as it was, the marker cannot be read, or
+the marker says clean on a file system that needs repair.
+
+What this shows: the two layers that would sit between Android's file
+system and a flash driver (only our own blocks; a marker the launcher
+can trust) can be built and hold under power cuts **on a disk that keeps
+what it is told**. What it does not show is anything about the flash:
+section 12 is unchanged, and the writer stays disabled. Not done: the
+read from Linux of the reported blocks. The read-only flash reader the
+standalone start uses was not active in this cable session (the store
+came from the computer), it serves the System partition, and it was not
+changed or extended for this.
+
 ## 12. The native storage driver: unresolved, and how to resume (2026-12-04)
 
 This section is a hand-over.  It records where persistent internal

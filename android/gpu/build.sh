@@ -197,5 +197,7 @@ for f in /gpu/tests/*.c; do
 done
 chown -R "$HOSTID" /build /out
 '
+# the notice that has to travel with these libraries (see notice.sh)
+OUT="$OUT" "$HERE/notice.sh"
 say "in $RES/vendor:"
 ( cd "$RES/vendor" && find . -type f -printf '    %-44p %10s bytes\n' | sort )

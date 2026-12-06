@@ -184,6 +184,7 @@ PRODUCT_COPY_FILES += \
     $(SLATE_GPU)/lib/egl/libGLESv1_CM_mesa.so:$(TARGET_COPY_OUT_VENDOR)/lib/egl/libGLESv1_CM_mesa.so \
     $(SLATE_GPU)/lib/egl/libGLESv2_mesa.so:$(TARGET_COPY_OUT_VENDOR)/lib/egl/libGLESv2_mesa.so \
     $(SLATE_GPU)/lib/libgallium_dri.so:$(TARGET_COPY_OUT_VENDOR)/lib/libgallium_dri.so \
+    $(SLATE_GPU)/etc/NOTICE.mesa.txt:$(TARGET_COPY_OUT_VENDOR)/etc/NOTICE.mesa.txt \
     device/slate/k93/gpu/sgx2d.README:$(TARGET_COPY_OUT_VENDOR)/etc/sgx2d/README
 else
 SLATE_APP_EGL := swiftshader
