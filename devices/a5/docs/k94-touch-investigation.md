@@ -114,21 +114,47 @@ Possible causes
    oscillator before GPIO0 can output it.  Registers 0x50-0x5f are in the
    clock/oscillator region; we haven't tried modifying them.
 
-4. **K94 needs the cal address 0x1000c000 for CONTINUOUS scan.**
-   With 0x10009000 we get 1 frame; with 0x1000c000 we get 0 frames.  Maybe
-   the K94 firmware puts calibration data at 0x1000c000 for a reason (the
-   K93's iOS kernelcache specifies this address as `cal-dl-addr`), and the
-   default address causes a partial init that generates one frame but can't
-   sustain scanning.  We'd need to extract the K94's own kernelcache to check
-   what `cal-dl-addr` it specifies.
+4. **K94 needs the cal address 0x1000c000 for CONTINUOUS scan.** — RULED OUT
+   With 0x10009000 we get 1 frame; with 0x1000c000 we get 0 frames.
+   Extracted the K94 iOS 8.4.1 kernelcache (12H321) PRELINK_INFO:
+   the K94 personality (`AppleMultitouchSPI - Z2,K94`) uses EXACTLY the
+   same `cal-dl-addr = 0x1000c000` and `fll-mval = 0x18da` as K48 and K93.
+   All three Z2 personalities (K48, K94, J1) reference the same value.
+   The K93 bringup doc confirms 0x1000c000 works on K93.  The fact that
+   it DOESN'T work on our K94 while both boards share the same firmware
+   and the same personality data points to hardware, not software.
+
+
+Extracted K94 iOS kext personality (2026-12-07)
+-----------------------------------------------
+Source: kernelcache.release.k94 from iPad2,2_8.4.1_12H321_Restore.ipsw
+Kext:   com.apple.driver.AppleMultitouchSPIZ2F13 (prelink load addr 0x806e5000)
+Path:   __PRELINK_INFO segment, IOKitPersonalities → "AppleMultitouchSPI - Z2,K94"
+
+  IOClass:                      AppleMultitouchZ2SPI
+  IONameMatch:                  multi-touch,k94
+  mt-merge-personality:         Z2F13,2
+  cal-dl-addr:                  0x1000c000 (IDREF → K48 definition)
+  fll-mval:                     0x18da     (IDREF → K48 definition)
+  touch-size-id:                0x3
+  parser-type:                  0x1
+  parser-options:               0x10
+  AutomaticallySetOperatingMode: true
+  HIDServiceSupport:            true
+  fw-execute-addr:              NOT in personality (hardcoded in driver)
+
+Comparison (all from K94 kernelcache 12H321):
+  K48 (Z2F13,1): cal-dl-addr=0x1000c000  fll-mval=0x18da
+  K94 (Z2F13,2): cal-dl-addr=0x1000c000  fll-mval=0x18da  ← identical
+  J1  (Z2F13,3): cal-dl-addr=0x1000c000  fll-mval=0x189c  ← only J1 differs
 
 
 Next steps
 ----------
-1. **Extract K94 kernelcache `cal-dl-addr`**: decrypt the K94 iOS 8.4.1
-   kernelcache (needs the K94 kernelcache decryption key from fwkeydb),
-   find MTSPIBootloader_Z2's `cal-dl-addr` for the K94 personality.  If it's
-   0x10009000, the default is correct; if it's something else, try it.
+1. ~~Extract K94 kernelcache `cal-dl-addr`~~ — DONE (0x1000c000, same as K93)
+   iOS uses the SAME cal-dl-addr for K94 that K93 uses.
+   We already know -C 0x1000c000 gives 0 frames on our K94.
+   Conclusion: the cal address is NOT the problem.
 
 2. **Boot iOS and test touch**: confirm touch works under iOS 9.3.5 on this
    iPad.  If it does, the hardware is fine and we have a software issue.  If
