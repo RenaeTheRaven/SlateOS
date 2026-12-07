@@ -258,6 +258,18 @@
 				function = "periph";
 			};
 
+			/* GPIO 63 (grape-clk, AP_CLK_32K_CUMULUS): the
+			 * wire that carries the digitizer's 32 kHz
+			 * reference.  On this board the PMU drives it
+			 * (PMU GPIO 0 at 0x51); GPIO 63 must be an
+			 * input so it doesn't fight the PMU.  iBEC
+			 * should leave it that way, but a patched iBEC
+			 * may not -- the touch node's pinctrl forces it. */
+			grape_clk_input: grape-clk-input {
+				pins = "gpio63";
+				function = "gpio";
+			};
+
 			/* The cameras' clock pins, 193 rear and 195 front (the
 			 * ADT's function-sensor_extclk and _extclk2): the
 			 * sensors' clocks while the ISP runs, plain outputs
@@ -361,6 +373,10 @@
 				/* the driver wants a clock; the digitizer's own comes
 				 * from the PMU (pmuclk-supply) */
 				clocks = <&refclk24mhz>;
+				/* GPIO 63 must be an input so the PMU's
+				 * 32 kHz passes through (grape-clk wire) */
+				pinctrl-names = "default";
+				pinctrl-0 = <&grape_clk_input>;
 				/* the digitizer is portrait (x 14745 across the
 				 * short side, y 19660 along the long one) and the
 				 * framebuffer landscape: touches on squares in its
