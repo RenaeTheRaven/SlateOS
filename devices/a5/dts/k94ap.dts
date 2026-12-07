@@ -11,15 +11,16 @@
  *
  *   - SoC: S5L8942X (CPID 0x8942, BoardId 6), the 32 nm die shrink;
  *     register-compatible with the K93's S5L8940X for all peripherals here
- *   - a Qualcomm MDM6610 baseband modem on HSIC (the EHCI controller);
- *     left disabled -- SlateOS does not drive the cellular radio
- *   - CPU affinity assumed 0x900 (same as K93); to be verified from the
- *     K94's own Apple DeviceTree (DeviceTree.k94ap.img3, 12H321)
+ *   - a baseband modem on SPI2 (ADT "spi,s5l8940x,baseband" at arm-io
+ *     + 0x2200000); left disabled -- SlateOS does not drive the cellular
+ *     radio.  EHCI has an HSIC port (port-type 2) which may be unused.
+ *   - CPU affinity assumed 0x900 (same as K93); needs a live MPIDR read
  *
- * TODO: extract the K94's ADT from iPad2,2_8.4.1_12H321_Restore.ipsw and
- * verify every address, interrupt and pin against it.  Until then, values
- * are carried over from the K93 (which the two boards are known to share
- * for all peripherals except the baseband).
+ * K94 ADT verified (DeviceTree.k94ap.img3, 12H321, extracted 2026-12-06):
+ * the GPIO, AIC, PMGR, WDT, PL310, SDIO, SPI1, UART, I2C, USB OTG, SGX
+ * and display controller addresses all match the K93's.  The touch is
+ * "multi-touch,k94" (same as the K93's ADT names it).  Peripheral
+ * registers are compatible with S5L8940X.
  *
  * ADT GPIO numbers are (port << 8) | pin, eight to a port, so 0x0703 is
  * pin 59.  PMU GPIO n is configured through PMU register 0x61 + n.
@@ -391,8 +392,8 @@
 
 		/*
 		 * USB.  The OTG PHY and the dwc2 gadget as on the K93.  The
-		 * K94 has a Qualcomm MDM6610 baseband modem on HSIC (behind
-		 * EHCI), but SlateOS does not drive the cellular radio, so
+		 * K94's baseband is on SPI2 (not HSIC); EHCI has an HSIC
+		 * port (ADT port-type 2) but nothing behind it in practice.
 		 * EHCI stays disabled as on the K93.
 		 */
 		otgphy: phy@6000000 {
