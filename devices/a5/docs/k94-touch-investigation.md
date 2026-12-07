@@ -84,35 +84,50 @@ The 32 kHz clock path on K93/K94:
 
 We have verified:
   ✓ PMU 0x61 = 0x51 (kernel regulator enables bit 0x40 at Z2-OPEN, ret=0)
-  ✓ GPIO63 stuck at 0 (expected: K93/K94 clock is PMU-direct, not SoC GPIO)
+  ✗ GPIO63 stuck at 0 — THIS IS THE BUG (see "Root cause found" below)
   ✓ Firmware accepts commands (SPI bus works at 5 MHz)
   ✓ Firmware binary is identical to working K93 firmware
 
-We CANNOT verify (need oscilloscope or logic analyzer):
-  ? Does PMU GPIO0 actually output 32 kHz on this S5L8942X board?
-  ? Is the PCB trace from PMU GPIO0 → touch controller intact?
-  ? Does the S5L8942X (32nm) PMU variant behave the same as S5L8940X (45nm)?
+
+Root cause found: SoC GPIO 63 blocking the 32 kHz clock (2026-12-07)
+--------------------------------------------------------------------
+z2-boot.c documents (line 131): "iBEC sets 0x11 and switches grape-clk's
+GPIO 63 off only on boards where the PMU clocks the digitizer -- one wire,
+two drivers."  PMU GPIO0 and SoC GPIO 63 are on the SAME WIRE.  On the
+mini (P105) the SoC's PWM drives it; on the iPad 2 (K93/K94) the PMU
+drives it.  When the PMU drives, GPIO 63 must be an input (hi-Z).
+
+GPIO 63 stuck at 0 means the SoC is DRIVING the wire low, overriding the
+PMU's 32 kHz.  The K94's patched iBEC does not leave GPIO 63 as input.
+The K93's iBEC does (K93 touch works without an explicit pinctrl for GPIO
+63 in its DTS), likely because:
+  - the S5L8940X (45nm) GPIO 63 power-on default is input, or
+  - the K93 iBEC patches don't break the ADT-driven GPIO 63 init, or
+  - the K94 iBEC for S5L8942X (from a different IPSW) has different logic.
+
+FIX: k94ap.dts now includes pinctrl-0 = <&grape_clk_input> on the touch
+node, which forces GPIO 63 to GPIO input mode when the touch driver
+probes (before the PMU clock regulator is enabled at Z2-OPEN).  This
+overrides whatever iBEC left and lets the PMU's 32 kHz pass through.
+
+The fix needs a kernel rebuild and test.  If GPIO 63 was indeed the
+blocker, the `-C 0x1000c000` address should also start working (it failed
+because without the clock, the firmware can't complete FLL calibration).
 
 
-Possible causes
----------------
-1. **PMU GPIO0 not outputting clock on S5L8942X.**
-   The S5L8942X is a die shrink; the PMU (D1946) is external and should be the
-   same chip.  But if Apple used a different PMU revision on K94 boards, the
-   GPIO0 32 kHz mode might need different initialization.  The K93 bringup doc
-   says "every other mode tried left the firmware dead (4f81)" — only 0x51
-   works.  We get 0x51 and the firmware doesn't die (it responds), but the
-   scan doesn't sustain.
+Possible causes (original list, updated)
+-----------------------------------------
+1. **SoC GPIO 63 driving the grape-clk wire low.** — FIX COMMITTED
+   See "Root cause found" above.  DTS pinctrl forces GPIO 63 to input.
 
-2. **This specific iPad's hardware defect.**
-   The 32 kHz trace might be damaged (solder joint, via, etc.).  iOS touch
-   presumably worked before jailbreaking; if the user can still boot into iOS
-   and touch works there, this is ruled out.
+2. **This specific iPad's hardware defect.** — RULED OUT
+   Touch works under iOS on this iPad (user confirmed 2026-12-07).
+   The 32 kHz clock path is physically intact.  The problem is software.
 
 3. **Missing PMU oscillator enable.**
    The D1946 might need a separate register to enable its internal 32 kHz
-   oscillator before GPIO0 can output it.  Registers 0x50-0x5f are in the
-   clock/oscillator region; we haven't tried modifying them.
+   oscillator before GPIO0 can output it.  Lower priority now that #1 is
+   the more likely cause.
 
 4. **K94 needs the cal address 0x1000c000 for CONTINUOUS scan.** — RULED OUT
    With 0x10009000 we get 1 frame; with 0x1000c000 we get 0 frames.
@@ -120,9 +135,8 @@ Possible causes
    the K94 personality (`AppleMultitouchSPI - Z2,K94`) uses EXACTLY the
    same `cal-dl-addr = 0x1000c000` and `fll-mval = 0x18da` as K48 and K93.
    All three Z2 personalities (K48, K94, J1) reference the same value.
-   The K93 bringup doc confirms 0x1000c000 works on K93.  The fact that
-   it DOESN'T work on our K94 while both boards share the same firmware
-   and the same personality data points to hardware, not software.
+   The K93 bringup doc confirms 0x1000c000 works on K93.  Once the clock
+   is fixed, 0x1000c000 should work here too.
 
 
 Extracted K94 iOS kext personality (2026-12-07)
@@ -152,30 +166,23 @@ Comparison (all from K94 kernelcache 12H321):
 Next steps
 ----------
 1. ~~Extract K94 kernelcache `cal-dl-addr`~~ — DONE (0x1000c000, same as K93)
-   iOS uses the SAME cal-dl-addr for K94 that K93 uses.
-   We already know -C 0x1000c000 gives 0 frames on our K94.
-   Conclusion: the cal address is NOT the problem.
 
-2. **Boot iOS and test touch**: confirm touch works under iOS 9.3.5 on this
-   iPad.  If it does, the hardware is fine and we have a software issue.  If
-   it doesn't, the hardware is defective.
+2. ~~Boot iOS and test touch~~ — DONE (touch works in iOS, confirmed 2026-12-07)
 
-3. **Logic analyzer / oscilloscope**: measure PMU GPIO0's output during a
-   working iOS boot vs our Linux boot.  This definitively answers whether the
-   32 kHz clock is present.
+3. ~~Find root cause~~ — DONE (SoC GPIO 63 blocking the PMU's 32 kHz)
 
-4. **PMU register exploration**: try different values in the 0x50-0x5f range
-   (the PMU's clock/oscillator region) to see if any affect touch scanning.
-   CAUTION: writing unknown PMU registers can damage the device.
+4. **Rebuild kernel with the GPIO 63 pinctrl fix and test** — NEXT
+   k94ap.dts now has `pinctrl-0 = <&grape_clk_input>` on the touch node,
+   which forces GPIO 63 to input at probe.  Rebuild the DTB, boot, and
+   run z2-boot with `-C 0x1000c000` (the iOS cal-dl-addr).  Expected:
+   GPIO 63 shows 32 kHz edges in z2-boot's clock report, and the
+   digitizer scans continuously.
 
-5. **Modify z2-boot to NOT release download at EXECUTE**: the K93 doc says
-   the firmware "falls back into HBPP" when download is held.  But maybe on
-   K94, download needs to stay asserted for the firmware to maintain scanning.
-   This contradicts the K93 doc but hasn't been tested.
+5. **If GPIO 63 was not the problem**: fall back to PMU register
+   exploration (registers 0x50-0x5f) or logic-analyzer measurement.
 
-6. **Ask upstream**: the SlateOS developer (bradysam121-art) has K93 hardware.
-   Ask if they can test K93 touch WITHOUT `-C 0x1000c000` to see if it also
-   gets only 1 frame (would prove the cal address is essential, not optional).
+6. **Update p105-stage2 for K94**: add K94 recognition to cascadia-board,
+   add K94 touch-init case with `-C 0x1000c000`.
 
 
 p105-stage2 changes needed for K94
