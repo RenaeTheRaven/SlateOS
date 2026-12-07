@@ -16,127 +16,89 @@ GL_RENDERER = "PowerVR SGX543MP2", GL_VERSION = "OpenGL ES 2.0 Mesa 26.1.8".
 System processes use SwiftShader (by design, via ro.slate.egl / ro.slate.app_egl).
 
 
-Working z2-boot command for K94
--------------------------------
-    z2-boot -Z -F 0x18da -E 0x10001800 -d -a 21 \
-            -b 9f0b0b02 -c /lib/firmware/mtcal.bin /tmp/K94.mtprops
+Working z2-boot command for K94 (Verified 2026-12-07)
+-----------------------------------------------------
+    z2-boot -Z -F 0x18da -E 0x10001800 -d -a 21 -C 0x1000c000 \
+            -b 9f0b0b02 -c /lib/firmware/mtcal.bin /lib/firmware/K94.mtprops
 
-Key difference from the K93 init script: NO `-C 0x1000c000`.
-The K93 script uses `-C 0x1000c000` (calibration download address override),
-but that address prevents the K94 digitizer from starting its scan (0 frames).
-The default address 0x10009000 produces 1 frame.
+Same flags as K93 — the cal-dl-addr 0x1000c000 IS correct.  The earlier
+"0 frames" result with -C 0x1000c000 was because the FLL needs ~4 seconds
+to lock after bf/af; short polling windows missed the frames.  Without
+-C (default 0x10009000), calibration lands at the wrong address and the
+IC can only manage a single boot-notification frame.
 
 
-What works
-----------
+What works (Verified 2026-12-07)
+--------------------------------
 - Firmware upload: accepted (ack 4bc1)
-- Calibration sequence: accepted (ack 4969)
+- Calibration sequence: accepted (ack 4969), cal-dl-addr 0x1000c000
 - EXECUTE: firmware starts, device info responds (family 13, max packet 4066)
 - performCalibSeq Z2 path: fll-mval 0x18da written to 0x10001c04
-- PMU 0x61 = 0x51 (correct 32 kHz clock mode)
+- PMU 0x61 = 0x51 (correct 32 kHz clock mode, same as K93)
 - Post-boot commands: device info (e2), report get/set all work
-- Report dump (-R): 105 reports answered, all consistent
+- **Continuous scanning**: after bf/af, the FLL locks in ~4 seconds and the
+  digitizer scans continuously.  ATTN fires on finger contact; touch events
+  reach /dev/input/event0 through the apple-z2 kernel driver.
 - GPIO 21 (ATTN): configured correctly as input, IRQ active-low, falling edge
 
 
-What does NOT work
+Earlier "1 frame then silence" diagnosis
+----------------------------------------
+Before the cal-dl-addr was corrected, testing without -C 0x1000c000
+(defaulting to 0x10009000) produced a single boot-notification frame.
+With the correct address AND enough time for FLL lock (~4 s), scanning
+is continuous.  All earlier test permutations used too short a polling
+window and/or the wrong cal address.
+
+
+32 kHz clock path
 ------------------
-The digitizer generates exactly 1 frame after EXECUTE and then goes silent.
-On K93, z2-boot.c says "a dozen ATTNs" fire after EXECUTE; on K94 we get zero.
-The single frame appears at the start of the poll phase (before READY or after),
-then no further ATTN assertions occur. The IRQ count stays constant.
-
-This is CONSISTENT across all tested configurations:
-
-  Tested and ruled out                          Result
-  ─────────────────────────────────────────────────────────
-  Default cal addr (0x10009000, no -C)          1 frame
-  K93 cal addr (-C 0x1000c000)                  0 frames
-  No calibration file (omit -c)                 1 frame
-  Direct pad monitoring (-S, bypass kernel)     1 frame
-  Additional PMU LDOs (-M 21:02:02 22:06:06)   1 frame
-  Skip post-boot dialogue (-q, no bf/af)        0 frames*
-  Different bf values (9b0b0b02)                1 frame
-  Settle after EXECUTE (-s 500)                 1 frame
-  Drain boot messages (-w 3)                    1 frame in drain, 0 after
-  Skip bf/af only (-B)                          1 frame in drain, 0 after
-  Wake command before boot (-W)                 1 frame
-  Operating modes 0,1,2,3 (-o 0,1,2,3)         1 frame total (mode 0 only)
-  N1 calibration path (no -Z, clk32-clock-en)   1 frame
-  Full power cycle (PMU LDO+clk off 5s)         1 frame
-
-  * -q skips bf/af AND device info, so the 0 is expected (no scan trigger)
-
-
-Root cause: 32 kHz reference clock
------------------------------------
-The firmware starts, generates one boot notification frame, and cannot
-sustain continuous scanning.  This is classic FLL-cannot-lock behavior:
-without the external 32 kHz reference, the scan loop runs once from an
-internal oscillator and stalls.
-
 The 32 kHz clock path on K93/K94:
   PMU D1946 register 0x61 (GPIO0 config)
    → mode bits 7:5 = 010 → 32 kHz output
    → physical pin on PMU package
-   → PCB trace
+   → PCB trace (DIRECTLY to touch IC, bypassing the SoC)
    → touch controller Zephyr2 clock input
 
-We have verified:
+Verified:
   ✓ PMU 0x61 = 0x51 (kernel regulator enables bit 0x40 at Z2-OPEN, ret=0)
-  ✗ GPIO63 stuck at 0 — THIS IS THE BUG (see "Root cause found" below)
   ✓ Firmware accepts commands (SPI bus works at 5 MHz)
   ✓ Firmware binary is identical to working K93 firmware
+  ✓ FLL locks and scanning works (touch events reach kernel)
 
 
-Root cause found: SoC GPIO 63 blocking the 32 kHz clock (2026-12-07)
---------------------------------------------------------------------
-z2-boot.c documents (line 131): "iBEC sets 0x11 and switches grape-clk's
-GPIO 63 off only on boards where the PMU clocks the digitizer -- one wire,
-two drivers."  PMU GPIO0 and SoC GPIO 63 are on the SAME WIRE.  On the
-mini (P105) the SoC's PWM drives it; on the iPad 2 (K93/K94) the PMU
-drives it.  When the PMU drives, GPIO 63 must be an input (hi-Z).
+GPIO 63 is NOT connected to PMU GPIO0 on K94 (2026-12-07)
+----------------------------------------------------------
+z2-boot.c documents GPIO 63 and PMU GPIO0 sharing one wire on P105.
+On K94 this is NOT the case.  Experimentally verified:
 
-GPIO 63 stuck at 0 means the SoC is DRIVING the wire low, overriding the
-PMU's 32 kHz.  The K94's patched iBEC does not leave GPIO 63 as input.
-The K93's iBEC does (K93 touch works without an explicit pinctrl for GPIO
-63 in its DTS), likely because:
-  - the S5L8940X (45nm) GPIO 63 power-on default is input, or
-  - the K93 iBEC patches don't break the ADT-driven GPIO 63 init, or
-  - the K94 iBEC for S5L8942X (from a different IPSW) has different logic.
+  - Toggling PMU GPIO0 between all output modes (0x09 = 32kHz, high,
+    low) produces ZERO effect on GPIO 63 (stuck at 0, no edges).
+  - Scanning all SoC GPIOs 55-75 and 140-165 with gpio-poke found no
+    32 kHz signal anywhere on the SoC.
+  - The 32 kHz clock goes directly from the PMU package to the touch
+    IC on the PCB, with no SoC GPIO in the path.
 
-FIX: k94ap.dts now includes pinctrl-0 = <&grape_clk_input> on the touch
-node, which forces GPIO 63 to GPIO input mode when the touch driver
-probes (before the PMU clock regulator is enabled at Z2-OPEN).  This
-overrides whatever iBEC left and lets the PMU's 32 kHz pass through.
-
-The fix needs a kernel rebuild and test.  If GPIO 63 was indeed the
-blocker, the `-C 0x1000c000` address should also start working (it failed
-because without the clock, the firmware can't complete FLL calibration).
+The DTS pinctrl fix for GPIO 63 (grape_clk_input) is harmless but
+unnecessary on K94.  It remains in the DTS for safety (the GPIO is
+unused, and input mode is correct if any future board routes it).
 
 
-Possible causes (original list, updated)
------------------------------------------
-1. **SoC GPIO 63 driving the grape-clk wire low.** — FIX COMMITTED
-   See "Root cause found" above.  DTS pinctrl forces GPIO 63 to input.
+Root cause of the original "1 frame" problem
+----------------------------------------------
+Two factors combined to produce the misleading "1 frame then silence":
 
-2. **This specific iPad's hardware defect.** — RULED OUT
-   Touch works under iOS on this iPad (user confirmed 2026-12-07).
-   The 32 kHz clock path is physically intact.  The problem is software.
+1. **Wrong cal-dl-addr (0x10009000 instead of 0x1000c000).**
+   Without -C, z2-boot defaults to 0x10009000.  Calibration data at the
+   wrong address meant the firmware couldn't complete FLL calibration
+   properly.  The IC generated one boot-notification frame and stalled.
+   With -C 0x1000c000 (the iOS value), calibration works and the FLL
+   locks after ~4 seconds.
 
-3. **Missing PMU oscillator enable.**
-   The D1946 might need a separate register to enable its internal 32 kHz
-   oscillator before GPIO0 can output it.  Lower priority now that #1 is
-   the more likely cause.
-
-4. **K94 needs the cal address 0x1000c000 for CONTINUOUS scan.** — RULED OUT
-   With 0x10009000 we get 1 frame; with 0x1000c000 we get 0 frames.
-   Extracted the K94 iOS 8.4.1 kernelcache (12H321) PRELINK_INFO:
-   the K94 personality (`AppleMultitouchSPI - Z2,K94`) uses EXACTLY the
-   same `cal-dl-addr = 0x1000c000` and `fll-mval = 0x18da` as K48 and K93.
-   All three Z2 personalities (K48, K94, J1) reference the same value.
-   The K93 bringup doc confirms 0x1000c000 works on K93.  Once the clock
-   is fixed, 0x1000c000 should work here too.
+2. **Insufficient FLL lock time.**  Early tests with -C 0x1000c000
+   showed "0 frames" because the polling window was too short.  The FLL
+   needs ~4 seconds to lock after bf/af.  A 5-second poll confirms
+   frames start at ~t+4.3s.
 
 
 Extracted K94 iOS kext personality (2026-12-07)
@@ -163,26 +125,20 @@ Comparison (all from K94 kernelcache 12H321):
   J1  (Z2F13,3): cal-dl-addr=0x1000c000  fll-mval=0x189c  ← only J1 differs
 
 
+Status
+------
+**VERIFIED 2026-12-07** — touch works on K94 (iPad2,2 GSM).  User tapped
+the glass and input events reached the kernel through the apple-z2 driver.
+IRQ count increased from 89 to 118 during touch testing.
+
 Next steps
 ----------
 1. ~~Extract K94 kernelcache `cal-dl-addr`~~ — DONE (0x1000c000, same as K93)
-
 2. ~~Boot iOS and test touch~~ — DONE (touch works in iOS, confirmed 2026-12-07)
-
-3. ~~Find root cause~~ — DONE (SoC GPIO 63 blocking the PMU's 32 kHz)
-
-4. **Rebuild kernel with the GPIO 63 pinctrl fix and test** — NEXT
-   k94ap.dts now has `pinctrl-0 = <&grape_clk_input>` on the touch node,
-   which forces GPIO 63 to input at probe.  Rebuild the DTB, boot, and
-   run z2-boot with `-C 0x1000c000` (the iOS cal-dl-addr).  Expected:
-   GPIO 63 shows 32 kHz edges in z2-boot's clock report, and the
-   digitizer scans continuously.
-
-5. **If GPIO 63 was not the problem**: fall back to PMU register
-   exploration (registers 0x50-0x5f) or logic-analyzer measurement.
-
-6. **Update p105-stage2 for K94**: add K94 recognition to cascadia-board,
-   add K94 touch-init case with `-C 0x1000c000`.
+3. ~~Find root cause~~ — DONE (wrong cal addr + insufficient FLL lock time)
+4. ~~Test on device~~ — DONE, VERIFIED (touch events reach kernel)
+5. **Update p105-stage2 for K94**: add K94 touch-init case with -C 0x1000c000
+6. **Fix make_overlay for K94**: handle K94.mtprops (not just K93.mtprops)
 
 
 p105-stage2 changes needed for K94
