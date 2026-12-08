@@ -186,6 +186,19 @@ static __attribute__((unused)) void cbc_decrypt(const struct aeskey *k, uint32_t
     }
 }
 
+/* the inverse, for writing pages as iOS does */
+static __attribute__((unused)) void cbc_encrypt(const struct aeskey *k, uint32_t ivpage, uint8_t *d, size_t n)
+{
+    uint8_t prev[16];
+    page_iv(ivpage, prev);
+    for (size_t o = 0; o < n; o += 16) {
+        for (int i = 0; i < 16; i++)
+            d[o + i] ^= prev[i];
+        aes_encrypt_block(k, d + o);
+        memcpy(prev, d + o, 16);
+    }
+}
+
 /* RFC 3394 key unwrap: inlen = 8 * (n + 1) bytes -> 8 * n; 1 if the check holds */
 static __attribute__((unused)) int aes_unwrap(const struct aeskey *kek, const uint8_t *in, int inlen, uint8_t *out)
 {

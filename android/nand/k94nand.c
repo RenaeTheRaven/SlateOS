@@ -4,6 +4,8 @@
  *
  *   k94nand parts                     the LwVM partitions
  *   k94nand read LPN [N]              logical pages, decrypted, to stdout
+ *   k94nand row CHIP ROW [m]          one physical page (hex row) decoded as
+ *                                     the FTL reads it (m: Data's media key)
  *   k94nand serve [-n FIRST] [PART...]
  *                                     /dev/nbdFIRST.. (default 4), read-only,
  *                                     System by default; TERM or INT stops it
@@ -681,7 +683,7 @@ static int serve(int first, char **names, int n)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: k94nand parts | read [-r] LPN [N] | serve [-n FIRST] [PARTITION...]\n");
+        fprintf(stderr, "usage: k94nand parts | read [-r] LPN [N] | row CHIP ROW [m] | serve [-n FIRST] [PARTITION...]\n");
         return 2;
     }
     struct sigaction sa = { .sa_handler = on_signal };
@@ -700,6 +702,30 @@ int main(int argc, char **argv)
     for (int bus = 0; bus < BUSES; bus++)
         if (!claim(bus))
             return 1;
+    /* row CHIP ROW: one physical page decoded as the FTL would: metadata to
+     * stderr; data to stdout, filesystem key (IV = lpn) for user pages,
+     * whitening key (IV = row) for the rest */
+    if (!strcmp(argv[1], "row") && argc >= 4) {
+        static uint8_t b[PAGE_DATA];
+        int chip = atoi(argv[2]);
+        uint32_t row = strtoul(argv[3], NULL, 16);
+        if (chip < 0 || chip >= CHIPS)
+            return 2;
+        struct pg p = read_row(chip, row, b);
+        fprintf(stderr, "chip %d row 0x%06x: %c lpn 0x%08x usn %u flags 0x%04x\n", chip, row,
+                p.cls, p.lpn, p.usn, p.flags);
+        if (p.cls != 'D')
+            return 1;
+        if (p.flags & FL_DATA) {
+            const struct aeskey *k = argc > 4 && !strcmp(argv[4], "m") ? media_key() : &k_fs;
+            if (!k)
+                return 1;
+            cbc_decrypt(k, p.lpn, b, PAGE_DATA);
+        }
+        else
+            cbc_decrypt(&k_white, row, b, PAGE_DATA);
+        return write_full(1, b, PAGE_DATA) ? 1 : 0;
+    }
     double t0 = now_us() / 1e6;
     if (load_vfl() || load_yaftl())
         return 1;
