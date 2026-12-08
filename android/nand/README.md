@@ -16,7 +16,8 @@ with them: `STORAGE_ARCHITECTURE.md` section 9.
 | `k93ftl.py` | computer | the translation layer's own structures in a full image: erased groups, the rules of user groups, context copies (STORAGE_ARCHITECTURE.md section 10) |
 | `k93lwvm.py` | computer | iOS's partition table from logical block 0 |
 | `k93meta.py` | computer | decodes a few scan records |
-| `build.sh` | computer | builds the three tablet tools, static, with the port's cross-compiler container |
+| `k94raw.c` | tablet | the K94's **raw** NAND (not PPN): chip IDs, raw pages, pages through the FMI's BCH engine with metadata and per-sector ECC results.  Its own read-only opcode list; `K94.md` has the format |
+| `build.sh` | computer | builds the tablet tools, static, with the port's cross-compiler container |
 
     sg docker -c "android/nand/build.sh /mnt/development/SlateAndroid/nand-tools"
     ssh root@10.55.0.2 'cat > /tmp/k93nand && chmod 755 /tmp/k93nand' < .../k93nand
