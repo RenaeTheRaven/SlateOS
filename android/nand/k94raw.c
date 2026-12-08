@@ -16,6 +16,7 @@
  *                                      first data bytes
  *   k94raw batch                       pages listed on stdin, binary records out
  *                                      (for k94ftl.py)
+ *   k94raw rawbatch                    the same, raw pages (8832 bytes, parity kept)
  *   k94raw ecc BUS CE ROW F            one page through the FMI's BCH engine
  *                                      in iOS's format: 8192 data + the
  *                                      metadata into F, ECC result per sector
@@ -74,6 +75,7 @@
 #define W(b, o, v)      ((b)[(o) / 4] = (v))
 
 #define PAGE_DATA       8192
+#define RAW_PAGE_BYTES  8832            /* 8 KiB + 640 spare as the bus gives it */
 #define PAGE_SPARE      640             /* Samsung ID byte 4 = 0x7a */
 #define PAGE_RAW        (PAGE_DATA + PAGE_SPARE)
 
@@ -501,6 +503,37 @@ static int cmd_batch(void)
     return 0;
 }
 
+/* rawbatch: lines "BUS CE ROW(hex)" on stdin -> per page 4 bytes (status
+ * byte, 0 ok / 1 failed, 2 pad) + the 8832 raw bytes, as k94raw page gives
+ * them (no ECC: for backups that keep the parity). */
+static int cmd_rawbatch(void)
+{
+    static uint8_t rec[4 + RAW_PAGE_BYTES];
+    char line[64];
+    int claimed[BUSES] = { 0, 0 };
+
+    while (!stop && fgets(line, sizeof(line), stdin)) {
+        int bus, ce;
+        unsigned row;
+        uint8_t st;
+        if (sscanf(line, "%d %d %x", &bus, &ce, &row) != 3 || bus < 0 || bus >= BUSES ||
+            ce < 0 || ce > 7)
+            return 1;
+        if (!claimed[bus]) {
+            if (!claim(bus))
+                return 1;
+            claimed[bus] = 1;
+        }
+        memset(rec, 0, sizeof(rec));
+        rec[1] = read_page(bus, ce, row, rec + 4, RAW_PAGE_BYTES, &st) ? 1 : 0;
+        rec[0] = st;
+        if (fwrite(rec, 1, sizeof(rec), stdout) != sizeof(rec))
+            return 1;
+        fflush(stdout);
+    }
+    return 0;
+}
+
 static int cmd_ids(void)
 {
     for (int bus = 0; bus < BUSES; bus++) {
@@ -566,6 +599,10 @@ int main(int argc, char **argv)
     if (argc >= 6 && !strcmp(argv[1], "ecc")) {
         open_all();
         return cmd_ecc(atoi(argv[2]), atoi(argv[3]), strtoul(argv[4], NULL, 0), argv[5]);
+    }
+    if (argc >= 2 && !strcmp(argv[1], "rawbatch")) {
+        open_all();
+        return cmd_rawbatch();
     }
     if (argc >= 2 && !strcmp(argv[1], "batch")) {
         open_all();
