@@ -79,3 +79,56 @@ patched iBEC -> Linux from System).
   surfaces at power-on are HFS+ on System, img3 parsing before the signature
   check, NVRAM, logos.  Unicorn harness (tests/test-pcless-ibec.py) could
   fuzz them.  Weeks to months, no guarantee.
+
+## The firmware area, mapped (offline, 2026-12-08)
+
+`k94fw.py map BACKUPDIR OUTDIR` rebuilds blocks 0-21 from the raw backup
+(~/Backups/k94-nand-2026-12-08).  The raw pages are uncorrected (85-197 bit
+errors per chip in LLB alone), but all 8 chips hold the same copy of boot,
+nvrm and firm, and the per-bit majority over them is exact: the APTicket's
+Apple signature verifies, and every firm image's SHA-1 over bytes
+[12, 20 + sigCheckArea) equals the ticket's digest for it.  The output is
+Apple's signed images and this iPad's ticket: local only.
+
+Boot-page format: 3 x (512 data + 53 BCH parity) = 1536 data bytes per page,
+the rest of the 8832-byte raw page a 00/ff filler.
+
+Block 0 page 0 (`ndrG`, repeated in page 1) holds the partition table at
+0x40f, 16-byte entries (reversed name, first block, block count, flags):
+
+| partition | blocks | contents |
+|---|---|---|
+| boot | 0 | ndrG header (pages 0-1), LLB img3 from page 2 (101 pages) |
+| plog | 1 | 16 pages; on chip 7 the Effaceable storage |
+| nvrm | 2-7 | NVRAM, copies in 2, 3, 6, 7 (4, 5 bad); CHRP format, `common` partition (auto-boot, boot-args, backlight-level, ...); the copy with the highest generation (header word 0) is current |
+| firm | 8-15 | `IMG2` directory (page 0), then img3s back to back in 512-byte units |
+| fsys | 16-8303 | the FTL (VFL contexts in 18-21) |
+| scfg, diag, fbbt | empty | |
+
+firm (IMG2: granularity 512, images from unit 3, 3069 units):
+
+| image | unit | block/page | bytes | proof |
+|---|---|---|---|---|
+| SCAB (APTicket) | 3 | 8/1 | 3072 | Apple signature (H4P-Darwin-Prod-CEPO1-Ticket-DataCenter) |
+| ibot (iBoot-2817.60.2) | 9 | 8/3 | 296448 | ticket field 7 |
+| chg1 | 588 | 9/68 | 15360 | field 79 |
+| bat0 | 618 | 9/78 | 30720 | field 14 |
+| batF | 678 | 9/98 | 29184 | field 80 |
+| logo | 735 | 9/117 | 6144 | field 23 |
+| recm | 747 | 9/121 | 39936 | field 16 |
+| dtre | 825 | 10/19 | 84480 | field 24 |
+| chg0 | 990 | 10/74 | 3072 | field 78 |
+| bat1 | 996 | 10/76 | 3072 | field 15 |
+| glyP | 1002 | 10/78 | 4608 | field 13 |
+
+The chain ends at unit 1011 (block 10 page 81); 2061 units (1030 KiB) are
+erased after it -- room for an `ibob` image (an iBoot is ~290 KiB) appended
+to the chain.  LLB (boot partition) is personalized by its own ECID + SHSH
+tags; that SHSH does not verify as plain RSA with its CERT, so on NAND it is
+probably stored encrypted (recalled: the 0x837 key -- not verified).  All 8
+copies agree on it bit for bit.
+
+Still to learn before any write: how iBoot finds images (the IMG2 header's
+other words, e.g. +0x30), whether the 6.1.3 LLB/iBoot expect the same
+layout, and the boot-page write path (k94prog writes the normal format;
+boot pages need FMI_CONFIG 0xf0 and the 3 x 512 layout).
