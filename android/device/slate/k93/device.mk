@@ -167,6 +167,8 @@ PRODUCT_PROPERTY_OVERRIDES += \
 PRODUCT_COPY_FILES += \
     $(LOCAL_PATH)/init.k93.rc:root/init.k93.rc \
     $(LOCAL_PATH)/ueventd.k93.rc:root/ueventd.k93.rc \
+    $(LOCAL_PATH)/init.k93.rc:root/init.k94.rc \
+    $(LOCAL_PATH)/ueventd.k93.rc:root/ueventd.k94.rc \
     $(LOCAL_PATH)/fstab.k93:root/fstab.k93 \
     $(LOCAL_PATH)/slate-adb-fence.sh:system/bin/slate-adb-fence.sh \
     $(LOCAL_PATH)/idc/Vendor_05ac_Product_0001.idc:system/usr/idc/Vendor_05ac_Product_0001.idc \
