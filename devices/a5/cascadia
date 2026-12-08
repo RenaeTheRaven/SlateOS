@@ -764,7 +764,7 @@ make_overlay_common() {
         # does not follow symlinks for imported RC files, so copy the file.
         if [ "$BOARD" = k94 ]; then
             mkdir -p "$OVL/etc/slate-android/ramdisk.d"
-            cp "$AOSP/out/target/product/k93/root/init.k93.rc" "$OVL/etc/slate-android/ramdisk.d/init.k94.rc" 2>/dev/null \
+            cp "${AOSP:-}/out/target/product/k93/root/init.k93.rc" "$OVL/etc/slate-android/ramdisk.d/init.k94.rc" 2>/dev/null \
                 || cp "$REPO/android/target/init.k93.rc" "$OVL/etc/slate-android/ramdisk.d/init.k94.rc" 2>/dev/null \
                 || note "note: no init.k93.rc source; on K94, copy it manually to /etc/slate-android/ramdisk.d/init.k94.rc"
             [ -s "$OVL/etc/slate-android/ramdisk.d/init.k94.rc" ] && note "ok: init.k94.rc (copy of init.k93.rc for Android hardware name)"
