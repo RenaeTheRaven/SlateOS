@@ -20,6 +20,8 @@ with them: `STORAGE_ARCHITECTURE.md` section 9.
 | `k94white.py` | computer | undoes the K94's data and metadata whitening on `k94raw ecc` pages (constants read from the 12H321 kernelcache, not stored here) |
 | `k94ftl.py` | computer | reads through the K94's VSVFL and YAFTL (`vpn`, `cxt`, `lpn`, `image PARTITION`); fetches pages with `k94raw batch` over ssh |
 | `k94nand.c` | tablet | the K94's iOS partitions as read-only NBD devices (`parts`, `read`, `serve`): VSVFL, YAFTL, LwVM and the AES on the tablet.  Needs `/tmp/k94keys` from `k94white.py --keys` (RAM only, never git); Data also `/tmp/k94datakey` from `k94aes` |
+| `k94file.c` | tablet | a Data file's contents under Data Protection (its `cprotect` key, unwrapped with the class key; blocks read from k94nand's `Data:raw`), `keybag` (class keys from `systembag.kb`), `census`, `check` (binary-plist soundness) |
+| `k94crypt.h` | tablet | the software AES-128/256, CBC, the IOP's IV, RFC 3394 unwrap and SHA-1 that `k94nand` and `k94file` share |
 | `k94aes.c` | tablet | the A5's hardware AES (behind the CDMA) from userspace: the UID-derived keys, the effaceable lockers, Data's media key -- all kept in the tablet's RAM, never printed |
 | `build.sh` | computer | builds the tablet tools, static, with the port's cross-compiler container |
 
@@ -43,8 +45,13 @@ with them: `STORAGE_ARCHITECTURE.md` section 9.
     /tmp/k94raw page 1 3 0x90 /tmp/eff1; /tmp/k94raw page 1 3 0xef /tmp/eff2
     /tmp/k94aes eff /tmp/eff1 /tmp/eff2
     /tmp/k94nand read -r 327680 > /tmp/datap0; /tmp/k94aes emftest /tmp/datap0
-    (K94NAND_PIDFILE=/tmp/k94nand.pid setsid nohup /tmp/k94nand serve -n 4 System Data > /tmp/k94nand.log 2>&1 </dev/null &)
+    (K94NAND_PIDFILE=/tmp/k94nand.pid setsid nohup /tmp/k94nand serve -n 4 System Data Data:raw > /tmp/k94nand.log 2>&1 </dev/null &)
     mount -t hfsplus -o ro /dev/nbd5 /mnt/iosdata
+    # file contents (class D now; A/B/C need the passcode): class keys, then a file
+    umask 077; /tmp/k94file /dev/nbd6 /mnt/iosdata/keybags/systembag.kb /tmp/k94systembag
+    /tmp/k94file keybag /tmp/k94systembag
+    /tmp/k94file /dev/nbd6 /mnt/iosdata/PATH/TO/FILE /tmp/OUT
+    # stopping: umount first, then TERM, and wait for the process to go
     ...
     umount /mnt/ios; kill -TERM <pid of the first k93nand>     # and wait for it
 
