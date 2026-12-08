@@ -25,11 +25,15 @@ The key and the seed are Apple's, so they are not in this file: they are read
 from the iOS 8.4.1 (12H321) kernelcache the port already decrypts for the K94
 (build/firmware/kernelcache.12H321.macho), at offsets checked against its hash.
 
+    k94white.py --keys KERNELCACHE OUT
+        writes the constants k94nand reads (1056 bytes) to OUT, mode 0600:
+        for the tablet's /tmp, never for git.
     k94white.py KERNELCACHE PAGE FILE [OUT]
         FILE: `k94raw ecc` output (8192 data + 12 metadata bytes).  Prints the
         de-whitened metadata; with OUT, writes the de-whitened data there.
 """
 import hashlib
+import os
 import struct
 import sys
 
@@ -106,6 +110,15 @@ def dewhiten_meta(table, page, meta):
 
 
 def main():
+    if len(sys.argv) == 4 and sys.argv[1] == '--keys':
+        # the constants k94nand needs, for the tablet's /tmp (RAM) only:
+        # whitening key, filesystem key, the 256 metadata words (LE)
+        key, table = load(sys.argv[2])
+        blob = key + filesystem_key(sys.argv[2]) + struct.pack('<256I', *table)
+        fd = os.open(sys.argv[3], os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.write(fd, blob)
+        os.close(fd)
+        return
     if len(sys.argv) < 4:
         sys.exit(__doc__)
     key, table = load(sys.argv[1])

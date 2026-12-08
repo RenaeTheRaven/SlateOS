@@ -380,6 +380,7 @@ out:
     return r;
 }
 
+#ifndef K94RAW_NO_MAIN      /* the commands; k94nand.c takes only the reader */
 static int cmd_ecc(int bus, int ce, uint32_t row, const char *path)
 {
     static uint8_t data[PAGE_DATA];
@@ -579,3 +580,4 @@ int main(int argc, char **argv)
             "       k94raw scan BUS CE FIRST COUNT [STEP] | k94raw batch < \"BUS CE ROW\" lines\n");
     return 1;
 }
+#endif /* K94RAW_NO_MAIN */
