@@ -160,3 +160,33 @@ controls, iBoot addresses:
 Next: a Unicorn harness per parser (as tests/test-pcless-ibec.py does for
 iBEC) to run iBoot's own code on crafted inputs, starting with the
 partition table and HFS+.
+
+### HFS+ under emulation (2026-12-08)
+
+`iboot-harness/` runs iBoot's own HFS+ code under Unicorn (inside the
+cascadia-build image): `hfsgen.py` builds valid HFSX volumes (fsck clean in
+the extents and catalog trees: multi-level catalogs, files in 30 extents
+with overflow records), `ibootemu.py` loads the locally decrypted iBoot and
+replaces only malloc/free/panic/printf/locks and the block device read,
+with a heap that checks every access byte-exact, and `fuzz_hfs.py` mounts
+(0x9ff33790) and reads files by path (0x9ff33de0) -- the kernelcache and
+`boot-ramdisk` path.  The iBoot image is never in git.
+
+Verified: all five seed volumes mount and every file reads back byte for
+byte through iBoot's code.  Static reading first: ReadExtent (0x9ff3395c)
+panics when the extents file needs its own overflow records (DRA's
+recursion, closed); the B-tree search (0x9ff342a8) is a loop whose node
+height must fall by one per level; catalog keys are bounds-checked;
+leaf-record copies are at most 0x108 bytes into 0x200 buffers; the path
+walker stops at depth 0x30 and 255-byte components.
+
+Fuzzing, 10 minutes: 7,095 mutated volumes, 394 edges in the HFS+ code,
+no write outside a block.  One finding, predicted by the reading: a 1-byte
+heap over-read in the record-offset helper (0x9ff34682) when a record
+starts at a node's last byte -- not usable.  One input ran past 5 M
+instructions (a slow loop: at worst a hang, not code execution).
+
+Conclusion: the HFS+ path is not where our bug is.  Next targets with the
+same harness: the NAND partition table (needs a fake NAND driver vtable at
+fs+0x44: page read 0xb8, partition callbacks 0xc0-0xc5), img3 tag parsing
+before the signature check, the APTicket DER parser, and effaceable.
