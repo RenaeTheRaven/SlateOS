@@ -19,7 +19,8 @@ with them: `STORAGE_ARCHITECTURE.md` section 9.
 | `k94raw.c` | tablet | the K94's **raw** NAND (not PPN): chip IDs, raw pages, pages through the FMI's BCH engine with metadata and per-sector ECC results.  Its own read-only opcode list; `K94.md` has the format |
 | `k94white.py` | computer | undoes the K94's data and metadata whitening on `k94raw ecc` pages (constants read from the 12H321 kernelcache, not stored here) |
 | `k94ftl.py` | computer | reads through the K94's VSVFL and YAFTL (`vpn`, `cxt`, `lpn`, `image PARTITION`); fetches pages with `k94raw batch` over ssh |
-| `k94nand.c` | tablet | the K94's iOS partitions as read-only NBD devices (`parts`, `read`, `serve`): VSVFL, YAFTL, LwVM and the AES on the tablet.  Needs `/tmp/k94keys` from `k94white.py --keys` (RAM only, never git) |
+| `k94nand.c` | tablet | the K94's iOS partitions as read-only NBD devices (`parts`, `read`, `serve`): VSVFL, YAFTL, LwVM and the AES on the tablet.  Needs `/tmp/k94keys` from `k94white.py --keys` (RAM only, never git); Data also `/tmp/k94datakey` from `k94aes` |
+| `k94aes.c` | tablet | the A5's hardware AES (behind the CDMA) from userspace: the UID-derived keys, the effaceable lockers, Data's media key -- all kept in the tablet's RAM, never printed |
 | `build.sh` | computer | builds the tablet tools, static, with the port's cross-compiler container |
 
     sg docker -c "android/nand/build.sh /mnt/development/SlateAndroid/nand-tools"
@@ -36,6 +37,14 @@ with them: `STORAGE_ARCHITECTURE.md` section 9.
     # on the tablet:
     (setsid nohup /tmp/k94nand serve -n 4 System > /tmp/k94nand.log 2>&1 </dev/null &)
     mount -t hfsplus -o ro /dev/nbd4 /mnt/ios
+    # Data as well: the device keys from the hardware AES (UID), then the
+    # effaceable lockers (two copies of the page) and Data's key -- before serve
+    /tmp/k94aes uid
+    /tmp/k94raw page 1 3 0x90 /tmp/eff1; /tmp/k94raw page 1 3 0xef /tmp/eff2
+    /tmp/k94aes eff /tmp/eff1 /tmp/eff2
+    /tmp/k94nand read -r 327680 > /tmp/datap0; /tmp/k94aes emftest /tmp/datap0
+    (K94NAND_PIDFILE=/tmp/k94nand.pid setsid nohup /tmp/k94nand serve -n 4 System Data > /tmp/k94nand.log 2>&1 </dev/null &)
+    mount -t hfsplus -o ro /dev/nbd5 /mnt/iosdata
     ...
     umount /mnt/ios; kill -TERM <pid of the first k93nand>     # and wait for it
 
