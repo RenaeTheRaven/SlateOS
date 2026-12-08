@@ -27,6 +27,8 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$ROOT":/src:ro -v "$OUT":/out cas
     # the K94'"'"'s raw NAND (no ppn.c: its own read-only opcode list)
     arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94raw /src/android/nand/k94raw.c
     arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94nand /src/android/nand/k94nand.c
+    # the A5'"'"'s hardware AES (CDMA) for the UID-derived keys
+    arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94aes /src/android/nand/k94aes.c
     rm -rf $T
 '
-ls -la "$OUT"/k93scan "$OUT"/k93nand "$OUT"/k93recover "$OUT"/slate-loop "$OUT"/k94raw "$OUT"/k94nand
+ls -la "$OUT"/k93scan "$OUT"/k93nand "$OUT"/k93recover "$OUT"/slate-loop "$OUT"/k94raw "$OUT"/k94nand "$OUT"/k94aes

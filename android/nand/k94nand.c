@@ -95,31 +95,43 @@ static void aes_tables(void)
     }
 }
 
-static void aes_expand(const uint8_t key[16], uint8_t rk[176])
+/* AES-128 or AES-256 (len 16 or 32): the round keys */
+struct aeskey {
+    int nr;
+    uint8_t rk[240];
+};
+
+static void aes_expand(const uint8_t *key, int len, struct aeskey *k)
 {
-    uint8_t rcon = 1;
-    memcpy(rk, key, 16);
-    for (int i = 16; i < 176; i += 4) {
+    uint8_t rcon = 1, *rk = k->rk;
+    int end = len == 32 ? 240 : 176;
+    k->nr = len == 32 ? 14 : 10;
+    memcpy(rk, key, len);
+    for (int i = len; i < end; i += 4) {
         uint8_t t[4] = { rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1] };
-        if (i % 16 == 0) {
+        if (i % len == 0) {
             uint8_t t0 = t[0];
             t[0] = sbox[t[1]] ^ rcon;
             t[1] = sbox[t[2]];
             t[2] = sbox[t[3]];
             t[3] = sbox[t0];
             rcon = (uint8_t)(rcon << 1) ^ (rcon & 0x80 ? 0x1b : 0);
+        } else if (len == 32 && i % len == 16) {
+            for (int j = 0; j < 4; j++)
+                t[j] = sbox[t[j]];
         }
         for (int j = 0; j < 4; j++)
-            rk[i + j] = rk[i - 16 + j] ^ t[j];
+            rk[i + j] = rk[i - len + j] ^ t[j];
     }
 }
 
-static void aes_decrypt_block(const uint8_t rk[176], uint8_t s[16])
+static void aes_decrypt_block(const struct aeskey *k, uint8_t s[16])
 {
+    const uint8_t *rk = k->rk;
     uint8_t t[16];
     for (int i = 0; i < 16; i++)
-        s[i] ^= rk[160 + i];
-    for (int round = 9; ; round--) {
+        s[i] ^= rk[16 * k->nr + i];
+    for (int round = k->nr - 1; ; round--) {
         /* InvShiftRows + InvSubBytes */
         for (int c = 0; c < 4; c++)
             for (int r = 0; r < 4; r++)
@@ -142,17 +154,23 @@ static void aes_decrypt_block(const uint8_t rk[176], uint8_t s[16])
 
 static int aes_selftest(void)
 {
-    /* FIPS-197 appendix C.1 */
-    static const uint8_t key[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
-    static const uint8_t ct[16] = { 0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
-                                    0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a };
-    uint8_t rk[176], b[16];
-    aes_expand(key, rk);
-    memcpy(b, ct, 16);
-    aes_decrypt_block(rk, b);
-    for (int i = 0; i < 16; i++)
-        if (b[i] != (uint8_t)(i * 0x11))
-            return -1;
+    /* FIPS-197 appendix C.1 (AES-128) and C.3 (AES-256) */
+    static const uint8_t ct128[16] = { 0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
+                                       0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a };
+    static const uint8_t ct256[16] = { 0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf,
+                                       0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49, 0x60, 0x89 };
+    uint8_t key[32], b[16];
+    struct aeskey k;
+    for (int i = 0; i < 32; i++)
+        key[i] = i;
+    for (int len = 16; len <= 32; len += 16) {
+        aes_expand(key, len, &k);
+        memcpy(b, len == 16 ? ct128 : ct256, 16);
+        aes_decrypt_block(&k, b);
+        for (int i = 0; i < 16; i++)
+            if (b[i] != (uint8_t)(i * 0x11))
+                return -1;
+    }
     return 0;
 }
 
@@ -168,13 +186,13 @@ static void page_iv(uint32_t x, uint8_t iv[16])
     }
 }
 
-static void cbc_decrypt(const uint8_t rk[176], uint32_t ivpage, uint8_t *d, size_t n)
+static void cbc_decrypt(const struct aeskey *k, uint32_t ivpage, uint8_t *d, size_t n)
 {
     uint8_t prev[16], c[16];
     page_iv(ivpage, prev);
     for (size_t o = 0; o < n; o += 16) {
         memcpy(c, d + o, 16);
-        aes_decrypt_block(rk, d + o);
+        aes_decrypt_block(k, d + o);
         for (int i = 0; i < 16; i++)
             d[o + i] ^= prev[i];
         memcpy(prev, c, 16);
@@ -183,7 +201,7 @@ static void cbc_decrypt(const uint8_t rk[176], uint32_t ivpage, uint8_t *d, size
 
 /* ---- keys ---------------------------------------------------------------- */
 
-static uint8_t rk_white[176], rk_fs[176];
+static struct aeskey k_white, k_fs;
 static uint32_t meta_table[256];
 
 static int load_keys(void)
@@ -196,8 +214,8 @@ static int load_keys(void)
         return -1;
     }
     fclose(f);
-    aes_expand(b, rk_white);
-    aes_expand(b + 16, rk_fs);
+    aes_expand(b, 16, &k_white);
+    aes_expand(b + 16, 16, &k_fs);
     for (int i = 0; i < 256; i++)
         meta_table[i] = rd32(b + 32 + 4 * i);
     return 0;
@@ -278,7 +296,7 @@ static struct pg read_vpn_ftl(uint32_t vpn, uint8_t *data)
 {
     struct pg p = read_vpn(vpn, data);
     if (p.cls == 'D')
-        cbc_decrypt(rk_white, p.row, data, PAGE_DATA);
+        cbc_decrypt(&k_white, p.row, data, PAGE_DATA);
     return p;
 }
 
@@ -297,7 +315,7 @@ static int load_vfl(void)
                 meta_ok = p.cls == 'D' && p.flags == 0x8000;
                 if (!meta_ok)
                     continue;
-                cbc_decrypt(rk_white, p.row, d, PAGE_DATA);
+                cbc_decrypt(&k_white, p.row, d, PAGE_DATA);
                 if (rd32(d + 0x7f4) >= 3)
                     continue;
                 if (!found || rd32(d) > best_usn) {
@@ -467,9 +485,14 @@ static uint32_t lpn_vpn(uint32_t lpn)
 }
 
 /* a logical page, decrypted; unmapped pages read as zeros */
-static int read_lpn(uint32_t lpn, uint8_t *out)
+/*
+ * A logical page, decrypted with KEY (NULL: as stored).  Pages are AES-CBC
+ * with IV = LFSR(lpn): System's (and the LwVM header's) with the FTL's fixed
+ * AES-128 key, Data's with its AES-256 media key from the LwVM locker.
+ */
+static int read_lpn(uint32_t lpn, uint8_t *out, const struct aeskey *key)
 {
-    static struct { uint32_t lpn; uint8_t d[PAGE_DATA]; } cache[64];
+    static struct { uint32_t lpn; const struct aeskey *key; uint8_t d[PAGE_DATA]; } cache[64];
     static int init;
     if (!init) {
         for (int i = 0; i < 64; i++)
@@ -477,7 +500,7 @@ static int read_lpn(uint32_t lpn, uint8_t *out)
         init = 1;
     }
     int slot = lpn % 64;
-    if (cache[slot].lpn == lpn) {
+    if (cache[slot].lpn == lpn && cache[slot].key == key) {
         memcpy(out, cache[slot].d, PAGE_DATA);
         return 0;
     }
@@ -493,19 +516,47 @@ static int read_lpn(uint32_t lpn, uint8_t *out)
         fprintf(stderr, "k94nand: lpn %u -> vpn %u: %c, metadata says lpn %u\n", lpn, v, p.cls, p.lpn);
         return -1;
     }
-    cbc_decrypt(rk_fs, lpn, out, PAGE_DATA);
+    if (key)
+        cbc_decrypt(key, lpn, out, PAGE_DATA);
     cache[slot].lpn = lpn;
+    cache[slot].key = key;
     memcpy(cache[slot].d, out, PAGE_DATA);
     return 0;
 }
 
 /* ---- LwVM ----------------------------------------------------------------- */
 
+/*
+ * The media key of an encrypted partition (LwVM attributes non-zero: Data):
+ * 32 bytes from K94NAND_MEDIAKEY (default /tmp/k94datakey), which
+ * `k94aes emftest` writes from the LwVM effaceable locker.
+ */
+static const struct aeskey *media_key(void)
+{
+    static struct aeskey k;
+    static int state;           /* 0 not tried, 1 loaded, -1 none */
+    if (!state) {
+        const char *path = getenv("K94NAND_MEDIAKEY") ? getenv("K94NAND_MEDIAKEY") : "/tmp/k94datakey";
+        uint8_t b[32];
+        FILE *f = fopen(path, "rb");
+        state = -1;
+        if (f && fread(b, 1, 32, f) == 32) {
+            aes_expand(b, 32, &k);
+            state = 1;
+        }
+        if (f)
+            fclose(f);
+        memset(b, 0, sizeof(b));
+    }
+    return state > 0 ? &k : NULL;
+}
+
 struct part {
     char name[40];
     uint64_t size, attr;
     uint32_t nchunks;
     uint16_t chunk[1024];
+    const struct aeskey *key;   /* NULL: encrypted and no media key given */
 };
 static struct part parts[12];
 static int nparts;
@@ -515,7 +566,7 @@ static int lwvm_load(void)
 {
     static uint8_t d[PAGE_DATA];
     static const uint8_t magic[4] = { 0x6a, 0x90, 0x88, 0xcf };
-    if (read_lpn(0, d) || memcmp(d, magic, 4)) {
+    if (read_lpn(0, d, &k_fs) || memcmp(d, magic, 4)) {
         fprintf(stderr, "k94nand: logical page 0 is not an LwVM header\n");
         return -1;
     }
@@ -529,6 +580,7 @@ static int lwvm_load(void)
         struct part *p = &parts[i];
         p->size = rd64(r + 40) - rd64(r + 32);
         p->attr = rd64(r + 48);
+        p->key = p->attr ? media_key() : &k_fs;
         for (int c = 0; c < 36 && rd16(r + 56 + 2 * c); c++)
             p->name[c] = rd16(r + 56 + 2 * c) < 128 ? rd16(r + 56 + 2 * c) : '?';
         p->nchunks = 0;
@@ -565,7 +617,7 @@ static int read_part(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
         uint64_t c = off / chunk_bytes, in = off % chunk_bytes;
         uint32_t lpn = p->chunk[c] * per + in / PAGE_DATA, o = in % PAGE_DATA;
         uint32_t n = PAGE_DATA - o < len ? PAGE_DATA - o : len;
-        if (c >= p->nchunks || read_lpn(lpn, d))
+        if (c >= p->nchunks || read_lpn(lpn, d, p->key))
             return -1;
         memcpy(out, d + o, n);
         out += n;
@@ -705,6 +757,11 @@ static int serve(int first, char **names, int n)
             fprintf(stderr, "k94nand: no LwVM partition %s\n", names[i]);
             continue;
         }
+        if (!p->key) {
+            fprintf(stderr, "k94nand: %s is encrypted and there is no media key "
+                    "(k94aes eff + emftest write /tmp/k94datakey)\n", names[i]);
+            continue;
+        }
         ex[nex].p = p;
         if (attach(&ex[nex], first + nex))
             return 1;
@@ -752,7 +809,7 @@ static int serve(int first, char **names, int n)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: k94nand parts | read LPN [N] | serve [-n FIRST] [PARTITION...]\n");
+        fprintf(stderr, "usage: k94nand parts | read [-r] LPN [N] | serve [-n FIRST] [PARTITION...]\n");
         return 2;
     }
     struct sigaction sa = { .sa_handler = on_signal };
@@ -777,9 +834,15 @@ int main(int argc, char **argv)
     fprintf(stderr, "k94nand: mounted in %.1f s, %lu page reads\n", now_us() / 1e6 - t0, nreads);
     if (!strcmp(argv[1], "read") && argc >= 3) {
         static uint8_t b[PAGE_DATA];
+        int raw_pages = 0;
+        if (!strcmp(argv[2], "-r") && argc >= 4) {
+            raw_pages = 1;
+            argv++;
+            argc--;
+        }
         uint32_t lpn = strtoul(argv[2], NULL, 0), n = argc > 3 ? strtoul(argv[3], NULL, 0) : 1;
         for (uint32_t i = 0; i < n && !stop; i++)
-            if (read_lpn(lpn + i, b) || write_full(1, b, PAGE_DATA))
+            if (read_lpn(lpn + i, b, raw_pages ? NULL : &k_fs) || write_full(1, b, PAGE_DATA))
                 return 1;
         return 0;
     }
@@ -789,9 +852,11 @@ int main(int argc, char **argv)
         printf("LwVM: %d partitions, chunks of %llu MiB\n", nparts,
                (unsigned long long)(chunk_bytes >> 20));
         for (int i = 0; i < nparts; i++)
-            printf("%-10s %8llu MB  %4u chunks  attributes %#llx\n", parts[i].name,
+            printf("%-10s %8llu MB  %4u chunks  attributes %#llx%s\n", parts[i].name,
                    (unsigned long long)(parts[i].size >> 20), parts[i].nchunks,
-                   (unsigned long long)parts[i].attr);
+                   (unsigned long long)parts[i].attr,
+                   !parts[i].key ? "  (encrypted: no media key)" :
+                   parts[i].key != &k_fs ? "  (encrypted: media key)" : "");
         return 0;
     }
     if (!strcmp(argv[1], "serve")) {
