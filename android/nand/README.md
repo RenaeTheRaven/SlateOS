@@ -20,6 +20,7 @@ with them: `STORAGE_ARCHITECTURE.md` section 9.
 | `k94white.py` | computer | undoes the K94's data and metadata whitening on `k94raw ecc` pages (constants read from the 12H321 kernelcache, not stored here) |
 | `k94ftl.py` | computer | reads through the K94's VSVFL and YAFTL (`vpn`, `cxt`, `lpn`, `image PARTITION`); fetches pages with `k94raw batch` over ssh |
 | `k94nand.c` | tablet | the K94's iOS partitions as read-only NBD devices (`parts`, `read`, `serve`): VSVFL, YAFTL, LwVM and the AES on the tablet.  Needs `/tmp/k94keys` from `k94white.py --keys` (RAM only, never git); Data also `/tmp/k94datakey` from `k94aes` |
+| `k94prog.c` | tablet | **writes**: block erase, raw and ECC page program (the IOP firmware's sequences, by PIO); one block at a time, named in `K94PROG_ALLOW`, never blocks 0-21 or the special blocks; `test` runs a whole erase/program/verify cycle |
 | `k94file.c` | tablet | a Data file's contents under Data Protection (its `cprotect` key, unwrapped with the class key; blocks read from k94nand's `Data:raw`), `keybag` (class keys from `systembag.kb`), `census`, `check` (binary-plist soundness) |
 | `k94crypt.h` | tablet | the software AES-128/256, CBC, the IOP's IV, RFC 3394 unwrap and SHA-1 that `k94nand` and `k94file` share |
 | `k94aes.c` | tablet | the A5's hardware AES (behind the CDMA) from userspace: the UID-derived keys, the effaceable lockers, Data's media key -- all kept in the tablet's RAM, never printed |
