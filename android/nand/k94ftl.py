@@ -12,11 +12,22 @@ below is the K94's (K94.md has where each piece comes from):
   VSVFL (vendor type 0x100014, 2 banks a chip): 16 banks; a virtual page vpn
   is bank vpn % 16, page (vpn // 16) % 128 of virtual block vpn // 2048; bank
   b is chip b % 8, and on that chip physical block 2 * vblock + b // 8 (the
-  translation at 0x80ef7f88 in the 12H321 kernelcache).  Bad-block remapping
-  is not applied yet: the first VFL context of every chip lists none.
+  translation at 0x80ef7f88 in the 12H321 kernelcache).  Bad blocks: each
+  chip's newest VFL context maps them to spares (parse_vfl_remap).
+
+  User pages are AES-CBC under the FTL's fixed filesystem key with an IV from
+  the logical page number (k94white.filesystem_key); right for the LwVM header
+  and System, not for Data's files.
 
     k94ftl.py KERNELCACHE vpn VPN [COUNT]      de-whitened pages, summarised
     k94ftl.py KERNELCACHE cxt VBLOCK           the YAFTL context starting there
+    k94ftl.py KERNELCACHE lpn CXT_VBLOCK LPN [COUNT] [OUT]
+                                               logical pages (context only)
+    k94ftl.py KERNELCACHE image CXT_VBLOCK PARTITION OUT
+                                               a partition (e.g. System) as a
+                                               sparse image, after replay
+  CXT_VBLOCK is the virtual block holding the YAFTL contexts (1851 on the
+  K94 tested).
 """
 import os
 import struct
@@ -37,13 +48,38 @@ PAGES_PER_VBLOCK = PAGES * BANKS
 REC = 4 + 8192 + 12
 
 
+VFL_CXT_BLOCKS = (18, 19, 20, 21)    # physical blocks (die 0) on every chip
+REMAP = {}                           # chip -> {bad physical block: replacement}
+
+
 def vpn_to_phys(vpn):
     bank, vpage = vpn % BANKS, vpn // BANKS
     vblock, page = vpage // PAGES, vpage % PAGES
     chip = bank % CHIPS
     block = 2 * vblock + bank // CHIPS
+    block = REMAP.get(chip, {}).get(block, block)
     die, blk = divmod(block, BLOCKS_PER_DIE)
     return chip % 2, chip // 2, page | blk << 7 | die << 20
+
+
+def parse_vfl_remap(cxt):
+    """A VSVFL context (layout of openiboot's vfl_vsvfl_context_t) -> {bad
+    physical block: replacement}.  reserved_block_pool_map (u16 at 0x26) has
+    a slot for each reserved virtual block, bank-in-chip slot // spare, virtual
+    block pool_start + slot % spare; a slot holds the physical block it
+    stands in for (0xfff0 free, 0xfffe the spare itself is bad)."""
+    usable, start = struct.unpack_from('<2H', cxt, 0x696)
+    spare = BLOCKS_PER_DIE - start
+    pool = struct.unpack_from('<%dH' % (spare * BANKS_PER_CHIP), cxt, 0x26)
+    out = {}
+    for slot, bad in enumerate(pool):
+        if bad in (0xfff0, 0xfffe, 0xffff):
+            continue
+        bank, i = divmod(slot, spare)
+        if bad % BANKS_PER_CHIP != bank:
+            sys.exit('VFL pool slot %d (bank %d) holds block %d' % (slot, bank, bad))
+        out[bad] = BANKS_PER_CHIP * (start + i) + bank
+    return out
 
 
 class Page:
@@ -51,6 +87,7 @@ class Page:
         self.cls, self.bits, self.uecc = chr(rec[0]), rec[1], rec[2]
         self.row = row
         raw, meta = rec[4:4 + 8192], rec[4 + 8192:4 + 8192 + 12]
+        self.raw = raw
         if self.cls == 'D':
             self.data = k94white.dewhiten_data(key, row, raw)
             self.meta = k94white.dewhiten_meta(table, row, meta)
@@ -62,6 +99,27 @@ class Page:
 class Flash:
     def __init__(self, kernelcache):
         self.key, self.table = k94white.load(kernelcache)
+        self.fs_key = k94white.filesystem_key(kernelcache)
+        self.load_vfl()
+
+    def load_vfl(self):
+        """The newest VSVFL context of each chip (highest usn_inc among the
+        pages of blocks 18-21 whose metadata says VFL: bytes 8-9 = 00 80,
+        version < 3) -> REMAP."""
+        for chip in range(CHIPS):
+            rows = [(chip % 2, chip // 2, b << 7 | p) for b in VFL_CXT_BLOCKS for p in range(PAGES)]
+            best = None
+            for p in self.read_rows(rows):
+                if p.cls != 'D' or p.meta[8:10] != b'\x00\x80':
+                    continue
+                if struct.unpack_from('<I', p.data, 0x7f4)[0] >= 3:
+                    continue
+                usn = struct.unpack_from('<I', p.data, 0)[0]
+                if best is None or usn > best[0]:
+                    best = (usn, p.data)
+            if best is None:
+                sys.exit('chip %d: no VFL context in blocks %s' % (chip, VFL_CXT_BLOCKS))
+            REMAP[chip] = parse_vfl_remap(best[1])
 
     def read_rows(self, rows):
         """rows: [(bus, ce, row)] -> [Page], one ssh session"""
@@ -88,7 +146,7 @@ class YAFTL:
     page number per index page, 0xffffffff for none.  An index page holds 2048
     32-bit virtual page numbers, one per logical page.  Context and TOC
     position are as found on the K94 (pages 4 and 5 of the copy); pages
-    written after the context are not replayed yet."""
+    written after the context: replay()."""
 
     TOC_OFFSET, TOC_PAGES = 4, 2
 
@@ -111,7 +169,36 @@ class YAFTL:
         self.total_pages = struct.unpack_from('<I', hd, 8)[0]
         toc = b''.join(pages[h + self.TOC_OFFSET + i].data for i in range(self.TOC_PAGES))
         self.toc = struct.unpack('<%dI' % (len(toc) // 4), toc)
+        self.vblocks = struct.unpack_from('<H', hd, 0x5c)[0]
         self.index_cache = {}
+        self.newer = {}          # lpn -> (usn, vpn), pages written after the context
+
+    def replay(self, log=print):
+        """Pick up user pages written after the context: blocks whose first
+        page is newer than it, and blocks still open at that time (last page
+        erased or newer).  Within them, data pages (flags 0x1000) newer than
+        the context override the index pages."""
+        firsts = [vb * PAGES_PER_VBLOCK for vb in range(self.vblocks)]
+        lasts = [f + PAGES_PER_VBLOCK - 1 for f in firsts]
+        pf = self.flash.read_vpns(firsts)
+        pl = self.flash.read_vpns(lasts)
+        cand = [vb for vb in range(self.vblocks)
+                if pf[vb].cls == 'D' and pf[vb].flags & 0x1000 and
+                (pf[vb].usn > self.usn or pl[vb].cls == 'E' or
+                 (pl[vb].cls == 'D' and pl[vb].usn > self.usn))]
+        log('replay: %d virtual blocks to read' % len(cand))
+        for vb in cand:
+            first = vb * PAGES_PER_VBLOCK
+            for at in range(0, PAGES_PER_VBLOCK, 256):
+                ps = self.flash.read_vpns(range(first + at, first + at + 256))
+                for i, p in enumerate(ps):
+                    if (p.cls == 'D' and p.flags & 0x1000 and p.usn > self.usn and
+                            p.lpn < self.total_pages and
+                            p.usn >= self.newer.get(p.lpn, (0,))[0]):
+                        self.newer[p.lpn] = (p.usn, first + at + i)
+                if any(p.cls == 'E' for p in ps):
+                    break
+        log('replay: %d logical pages newer than the context' % len(self.newer))
 
     def lpn_to_vpn(self, lpns):
         """[lpn] -> [vpn or None]"""
@@ -123,13 +210,18 @@ class YAFTL:
             self.index_cache[i] = struct.unpack('<2048I', p.data)
         out = []
         for lpn in lpns:
+            if lpn in self.newer:
+                out.append(self.newer[lpn][1])
+                continue
             idx = self.index_cache.get(lpn // 2048)
             v = idx[lpn % 2048] if idx else 0xffffffff
             out.append(None if v == 0xffffffff else v)
         return out
 
     def read_lpns(self, lpns):
-        """[lpn] -> [8192 bytes] (zeros for unmapped logical pages)"""
+        """[lpn] -> [8192 bytes] (zeros for unmapped logical pages).  User
+        pages are under the FTL's fixed filesystem key (IV from the lpn), not
+        the whitening: right for LwVM and System, not for Data's file contents."""
         vpns = self.lpn_to_vpn(lpns)
         mapped = [v for v in vpns if v is not None]
         got = dict(zip(mapped, self.flash.read_vpns(mapped)))
@@ -141,8 +233,56 @@ class YAFTL:
             p = got[v]
             if p.cls != 'D' or p.lpn != lpn:
                 sys.exit('lpn %d -> vpn %d: page %s, its metadata says lpn %d' % (lpn, v, p.cls, p.lpn))
-            out.append(p.data)
+            out.append(k94white.dewhiten_data(self.flash.fs_key, lpn, p.raw))
         return out
+
+
+def lwvm(page0):
+    """LwVM table from logical page 0 -> (chunk bytes, {name: (size, [disk chunk
+    for each of the partition's chunks, in order], attributes)})"""
+    if page0[:4] != bytes.fromhex('6a9088cf'):
+        sys.exit('logical page 0 is not an LwVM header')
+    media, = struct.unpack_from('<Q', page0, 0x20)
+    n, = struct.unpack_from('<I', page0, 0x28)
+    chunk = 1 << 20
+    while media > chunk * 1024:
+        chunk <<= 1
+    cmap = struct.unpack_from('<1024H', page0, 0x800)
+    parts = {}
+    for i in range(n):
+        r = page0[0x200 + i * 0x80:0x280 + i * 0x80]
+        begin, end, attr = struct.unpack_from('<QQQ', r, 32)
+        name = r[56:56 + 72].decode('utf-16le', 'replace').split('\0')[0]
+        chunks = [c for _, c in sorted((v & 0xfff, c) for c, v in enumerate(cmap)
+                                       if v not in (0xf000, 0xf3ff) and v >> 12 == i)]
+        parts[name] = (end - begin, chunks, attr)
+    return chunk, parts
+
+
+def image(ftl, part, out, log=print):
+    chunk, parts = lwvm(ftl.read_lpns([0])[0])
+    if part not in parts:
+        sys.exit('no partition %r (have %s)' % (part, ', '.join(parts)))
+    size, chunks, attr = parts[part]
+    per = chunk // 8192
+    lpns = [c * per + i for c in chunks for i in range(per)][:(size + 8191) // 8192]
+    log('%s: %.1f MiB in %d chunks of %d MiB, %d logical pages' % (
+        part, size / 2**20, len(chunks), chunk >> 20, len(lpns)))
+    mapped = 0
+    with open(out, 'wb') as f:
+        f.truncate(size)
+        for at in range(0, len(lpns), 1024):
+            group = lpns[at:at + 1024]
+            vs = ftl.lpn_to_vpn(group)
+            want = [(i, l) for i, (l, v) in enumerate(zip(group, vs)) if v is not None]
+            datas = ftl.read_lpns([l for _, l in want])
+            for (i, _), d in zip(want, datas):
+                f.seek((at + i) * 8192)
+                f.write(d[:max(0, min(8192, size - (at + i) * 8192))])
+            mapped += len(want)
+            if at % 16384 == 0:
+                log('  %d / %d pages, %d mapped' % (at + len(group), len(lpns), mapped))
+    log('wrote %s: %d of %d pages mapped' % (out, mapped, len(lpns)))
 
 
 def summary(vpn, p):
@@ -179,6 +319,12 @@ def main():
             print('lpn %d -> vpn %s: %s %s' % (lpn, v, d[:32].hex(), asc))
         if len(sys.argv) > 6:
             open(sys.argv[6], 'wb').write(b''.join(datas))
+    elif cmd == 'image' and len(sys.argv) == 6:
+        # k94ftl.py KC image CXT_VBLOCK PARTITION OUT
+        ftl = YAFTL(fl, arg)
+        print('context usn %08x at vpn %d' % (ftl.usn, ftl.header_vpn))
+        ftl.replay()
+        image(ftl, sys.argv[4], sys.argv[5])
     else:
         sys.exit(__doc__)
 

@@ -14,8 +14,12 @@ iOS whitens what it writes to raw NAND, in two independent ways (K94.md):
             0x19660d + 0x3c6ef35f; entry = x }.
 
 "page" is the row within the chip (k94raw's ROW).  Neither needs anything from
-the device: it is not encryption.  Files under Data Protection are encrypted on
-top of this, with per-file keys; this does not touch that.
+the device: it is not encryption.
+
+User pages (YAFTL logical pages) are not whitened but AES-CBC'd by the IOP
+with a key the FTL passes in: for the partition table and System a second
+fixed key in AppleNANDLegacyFTL (filesystem_key), IV from the logical page
+number; Data's files have per-file keys instead.
 
 The key and the seed are Apple's, so they are not in this file: they are read
 from the iOS 8.4.1 (12H321) kernelcache the port already decrypts for the K94
@@ -64,6 +68,20 @@ def load(path):
             x = (x * LCG_A + LCG_C) & 0xffffffff
         table.append(x)
     return key, table
+
+
+FTL_FS_KEY = 0xeab000 + 0x22520     # AppleNANDLegacyFTL __DATA (VA 0x80f15520): 16 bytes
+
+
+def filesystem_key(path):
+    """The fixed key iOS's FTL gives the IOP (option 0x40, UseAES) for logical
+    pages that carry no key of their own -- the partition table and System.
+    Same CBC and IV function as the whitening, but the IV is made from the
+    *logical* page number."""
+    kc = open(path, 'rb').read()
+    if hashlib.sha256(kc).hexdigest() != KERNELCACHE_SHA256:
+        sys.exit('%s: not the 12H321 kernelcache these offsets are for' % path)
+    return kc[FTL_FS_KEY:FTL_FS_KEY + 16]
 
 
 def data_iv(page):
