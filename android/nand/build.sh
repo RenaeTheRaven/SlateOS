@@ -33,6 +33,8 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$ROOT":/src:ro -v "$OUT":/out cas
     arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94file /src/android/nand/k94file.c
     # the one tool that writes: erase and program, one named block at a time
     arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94prog /src/android/nand/k94prog.c
+    # Linux's own read-write area in VSVFL's unused spares, served with iOS's partitions
+    arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94area /src/android/nand/k94area.c
     rm -rf $T
 '
-ls -la "$OUT"/k93scan "$OUT"/k93nand "$OUT"/k93recover "$OUT"/slate-loop "$OUT"/k94raw "$OUT"/k94nand "$OUT"/k94aes "$OUT"/k94file "$OUT"/k94prog
+ls -la "$OUT"/k93scan "$OUT"/k93nand "$OUT"/k93recover "$OUT"/slate-loop "$OUT"/k94raw "$OUT"/k94nand "$OUT"/k94aes "$OUT"/k94file "$OUT"/k94prog "$OUT"/k94area
