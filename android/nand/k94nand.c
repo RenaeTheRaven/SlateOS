@@ -129,6 +129,8 @@ static struct pg read_row(int chip, uint32_t row, uint8_t *data)
 
 static struct { int n; uint16_t bad[512], to[512]; } remap[CHIPS];
 static uint32_t usable_blocks = 0;
+/* each chip's spare pool from its newest VFL context (0xfff0 = free) */
+static struct { uint32_t start, slots; uint16_t slot[512]; } pool[CHIPS];
 
 static uint32_t vpn_row(uint32_t vpn, int *chip)
 {
@@ -196,6 +198,10 @@ static int load_vfl(void)
             return -1;
         }
         remap[chip].n = 0;
+        pool[chip].start = start;
+        pool[chip].slots = 2 * spare;
+        for (uint32_t slot = 0; slot < 2 * spare; slot++)
+            pool[chip].slot[slot] = rd16(best + 0x26 + 2 * slot);
         for (uint32_t slot = 0; slot < 2 * spare; slot++) {
             uint16_t bad = rd16(best + 0x26 + 2 * slot);
             if (bad == 0xfff0 || bad == 0xfffe || bad == 0xffff)
@@ -511,13 +517,24 @@ static int write_full(int fd, const void *buf, size_t n)
     return 0;
 }
 
+/* an NBD export: an iOS partition (read-only), or another source (k94area) */
 struct export {
+    const char *name;
+    uint64_t size;
     struct part *p;
     const struct aeskey *key;   /* NULL: NAME:raw, the pages as stored */
+    int (*rd)(struct export *e, uint64_t off, uint8_t *buf, uint32_t len);
+    int (*wr)(struct export *e, uint64_t off, const uint8_t *buf, uint32_t len);  /* NULL: read-only */
+    int (*fl)(struct export *e);
     int nbd, sock;
     pid_t child;
     char dev[24];
 };
+
+static int part_rd(struct export *e, uint64_t off, uint8_t *buf, uint32_t len)
+{
+    return read_part(e->p, e->key, off, buf, len);
+}
 
 static int attach(struct export *e, int idx)
 {
@@ -539,8 +556,9 @@ static int attach(struct export *e, int idx)
         return -1;
     }
     if (ioctl(e->nbd, NBD_SET_BLKSIZE, 4096UL) ||
-        ioctl(e->nbd, NBD_SET_SIZE_BLOCKS, (unsigned long)(e->p->size / 4096)) ||
-        ioctl(e->nbd, NBD_SET_FLAGS, (unsigned long)(NBD_FLAG_HAS_FLAGS | NBD_FLAG_READ_ONLY)) ||
+        ioctl(e->nbd, NBD_SET_SIZE_BLOCKS, (unsigned long)(e->size / 4096)) ||
+        ioctl(e->nbd, NBD_SET_FLAGS, (unsigned long)(NBD_FLAG_HAS_FLAGS |
+              (e->wr ? NBD_FLAG_SEND_FLUSH : NBD_FLAG_READ_ONLY))) ||
         ioctl(e->nbd, NBD_SET_SOCK, sv[0])) {
         perror("nbd ioctl (is the device in use?)");
         return -1;
@@ -561,8 +579,9 @@ static int attach(struct export *e, int idx)
     }
     close(sv[0]);
     e->sock = sv[1];
-    fprintf(stderr, "k94nand: %s = %s%s, %llu MB, read-only\n", e->dev, e->p->name,
-            e->key ? "" : " as stored", (unsigned long long)(e->p->size >> 20));
+    fprintf(stderr, "k94nand: %s = %s%s, %llu MB, %s\n", e->dev, e->name,
+            e->p && !e->key ? " as stored" : "", (unsigned long long)(e->size >> 20),
+            e->wr ? "read-write" : "read-only");
     return 0;
 }
 
@@ -582,7 +601,7 @@ static int serve_one(struct export *e)
         int r = 0;
         if (len > sizeof(sbuf) && !(buf = malloc(len)))
             rp.error = htonl(ENOMEM);
-        else if (from + len > e->p->size || read_part(e->p, e->key, from, buf, len))
+        else if (from + len > e->size || e->rd(e, from, buf, len))
             rp.error = htonl(EIO);
         if (write_full(e->sock, &rp, sizeof(rp)) || (!rp.error && write_full(e->sock, buf, len)))
             r = -1;
@@ -593,15 +612,22 @@ static int serve_one(struct export *e)
     case NBD_CMD_DISC:
         return -1;
     case NBD_CMD_WRITE:
-        for (uint32_t left = len; left; ) {     /* swallow the data, refuse */
+        if (!e->wr)
+            rp.error = htonl(EPERM);            /* still read the data, then refuse */
+        else if (from + len > e->size)
+            rp.error = htonl(EINVAL);
+        for (uint32_t left = len; left; ) {
             uint32_t n = left < sizeof(sbuf) ? left : sizeof(sbuf);
             if (read_full(e->sock, buf, n))
                 return -1;
+            if (!rp.error && e->wr(e, from + (len - left), buf, n))
+                rp.error = htonl(EIO);
             left -= n;
         }
-        rp.error = htonl(EPERM);
         break;
     case NBD_CMD_FLUSH:
+        if (e->fl && e->fl(e))
+            rp.error = htonl(EIO);
         break;
     default:
         rp.error = htonl(EPERM);
@@ -609,16 +635,11 @@ static int serve_one(struct export *e)
     return write_full(e->sock, &rp, sizeof(rp));
 }
 
-static int serve(int first, char **names, int n)
+/* exports for the named iOS partitions ("NAME" or "NAME:raw"); returns how many */
+static int part_exports(struct export *ex, int max, char **names, int n)
 {
-    static char *deflt[] = { "System" };
-    struct export ex[12];
     int nex = 0;
-    if (!n) {
-        names = deflt;
-        n = 1;
-    }
-    for (int i = 0; i < n && nex < 12; i++) {
+    for (int i = 0; i < n && nex < max; i++) {
         char name[48];
         snprintf(name, sizeof(name), "%s", names[i]);
         char *suffix = strstr(name, ":raw");
@@ -635,12 +656,18 @@ static int serve(int first, char **names, int n)
                     "(k94aes eff + emftest write /tmp/k94datakey)\n", names[i]);
             continue;
         }
-        ex[nex].p = p;
-        ex[nex].key = raw ? NULL : p->key;
-        if (attach(&ex[nex], first + nex))
-            return 1;
+        ex[nex] = (struct export){ .name = p->name, .size = p->size, .p = p,
+                                   .key = raw ? NULL : p->key, .rd = part_rd };
         nex++;
     }
+    return nex;
+}
+
+static int serve_exports(int first, struct export *ex, int nex)
+{
+    for (int i = 0; i < nex; i++)
+        if (attach(&ex[i], first + i))
+            return 1;
     if (!nex)
         return 1;
     signal(SIGHUP, SIG_IGN);
@@ -678,8 +705,20 @@ static int serve(int first, char **names, int n)
     return 0;
 }
 
+static int serve(int first, char **names, int n)
+{
+    static char *deflt[] = { "System" };
+    struct export ex[12];
+    if (!n) {
+        names = deflt;
+        n = 1;
+    }
+    return serve_exports(first, ex, part_exports(ex, 12, names, n));
+}
+
 /* ---- main ---------------------------------------------------------------- */
 
+#ifndef K94NAND_NO_MAIN
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -768,3 +807,4 @@ int main(int argc, char **argv)
     fprintf(stderr, "k94nand: unknown command %s\n", argv[1]);
     return 2;
 }
+#endif
