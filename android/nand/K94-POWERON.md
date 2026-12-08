@@ -58,3 +58,24 @@ patched iBEC -> Linux from System).
   https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/DRA-v6
 - powdersn0w: https://github.com/LukeZGD/Legacy-iOS-Kit/wiki/powdersn0w
 - Signing status: https://api.ipsw.me/v4/device/iPad2,2?type=ota
+
+## Our own tools instead of a restore (2026-12-08)
+
+- Signing our own LLB/iBoot is out: the boot ROM checks LLB's RSA signature
+  against Apple's root and this ECID's ticket, LLB checks iBoot the same
+  way; keys we hold only decrypt.  A NAND write of an unsigned LLB ends in
+  DFU.
+- The firmware area is plain img3s in blocks 0-21 (raw backup
+  ~/Backups/k94-nand-2026-12-08, chip0 die0): `illb` (LLB), `cert`, `SCAB`,
+  `ibot` (iBoot-2817.60.2 = 9.3.5), `chg0/1`, `bat0/1/F`, `logo`, `recm`,
+  `dtre`, `glyP`.  k94prog can write these blocks.
+- So DRA v6 might be installed without a restore: a personalized 6.1.3 OTA
+  ticket (still signed), the 6.1.3 LLB + iBoot and an `ibob` image written
+  into the firmware area, DRA's trigger on System, `boot-ramdisk` set -- iOS
+  9.3.5, its data and the Linux area kept.  Not done by anyone publicly this
+  way; an inference.  A wrong write = DFU = restore (wipe), unless a pwned
+  DFU (checkm8-a5 on a Pi Pico) lets us rewrite the boot blocks from backup.
+- Our own iBoot bug (8.4.1 / 9.3.5 / 6.1.3 bootchains are signed): reachable
+  surfaces at power-on are HFS+ on System, img3 parsing before the signature
+  check, NVRAM, logos.  Unicorn harness (tests/test-pcless-ibec.py) could
+  fuzz them.  Weeks to months, no guarantee.
