@@ -494,6 +494,24 @@ guard() {
         fi
         [ "$BATTERY_LOG" = 1 ] && [ $((tick % 6)) = 0 ] && battery_line >> $RUN/battery.log
     done
+    # Android's init is gone.  Its own "Power off" powers the iPad off, the
+    # way Linux's poweroff does it: PID 1's USR2 (stage 2's p105_down), which
+    # runs `slate-android stop` first -- /data unmounted, the K94's area
+    # checkpointed.  Its "Restart" starts Android again, Linux staying up.
+    # A stop of ours (137) or a crash is left as it is.
+    n=0; while [ ! -s $RUN/init.exit ] && [ $n -lt 30 ]; do usleep 100000; n=$((n+1)); done
+    case "$(cat $RUN/init.exit 2>/dev/null)" in
+        130) # only when PID 1 catches USR2 (SigCgt bit 11): uncaught, it
+             # would end PID 1, a panic
+             if [ $(( 0x$(awk '/^SigCgt/ { print $2 }' /proc/1/status) & 0x800 )) != 0 ]; then
+                 say "Android powered off: powering the iPad off"
+                 kill -USR2 1
+             else
+                 say "Android powered off; PID 1 has no power-off of its own -- Linux stays up"
+             fi ;;
+        129) say "Android restarted: starting it again"
+             setsid /bin/sh -c '"$0" stop; "$0" start' "$0" </dev/null >/dev/null 2>&1 & ;;
+    esac
 }
 
 battery() {
@@ -598,21 +616,31 @@ start() {
     # process's root still leads to them, and env -i leaves Android's PATH.)
     chroot_bin=$(command -v chroot) || die "no chroot in this image"
     env_bin=$(command -v env) || die "no env in this image"
-    setsid unshare -m -p -f --propagation private /bin/sh -c "
-        cd $A && mount --move $A / || exit 97
+    #
+    # How Android's init ended is kept in $RUN/init.exit: a reboot() in a
+    # PID namespace ends only the namespace, its init killed with SIGINT for
+    # a power-off and SIGHUP for a restart, and unshare passes that on: 130
+    # is Android's "Power off", 129 its "Restart", 137 `slate-android stop`.
+    # guard acts on it.  (The wrapper waits for unshare to learn its status.)
+    inner="cd $A && mount --move $A / || exit 97
         exec $env_bin -i PATH=/sbin:/system/sbin:/system/bin:/system/xbin:/vendor/bin \\
-            $chroot_bin . /init" </dev/null >$RUN/init.out 2>&1 &
-    up=$!
+            $chroot_bin . /init"
+    rm -f $RUN/init.exit $RUN/unshare.pid
+    setsid /bin/sh -c '
+        unshare -m -p -f --propagation private /bin/sh -c "$1" &
+        echo $! > "$2/unshare.pid"
+        wait $!
+        echo $? > "$2/init.exit"' sh "$inner" "$RUN" </dev/null >$RUN/init.out 2>&1 &
     n=0
     while [ $n -lt 50 ]; do
-        c=$(pgrep -P "$up" 2>/dev/null | head -n 1)
-        [ -n "$c" ] && break
+        up=$(cat $RUN/unshare.pid 2>/dev/null)
+        [ -n "$up" ] && c=$(pgrep -P "$up" 2>/dev/null | head -n 1)
+        [ -n "${c:-}" ] && break
         n=$((n+1)); usleep 100000
     done
     [ -n "${c:-}" ] || die "Android's init did not start (see $RUN/init.out)"
     echo "$c" > $RUN/pid
     cut -d. -f1 /proc/uptime > $RUN/start-uptime
-    echo "$up" > $RUN/unshare.pid
     say "Android's init is pid $c here (1 in its namespace)"
     ( trap '' HUP; guard ) </dev/null >/dev/null 2>&1 &
     echo $! > $RUN/guard.pid
