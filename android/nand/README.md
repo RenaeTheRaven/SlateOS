@@ -17,6 +17,7 @@ with them: `STORAGE_ARCHITECTURE.md` section 9.
 | `k93lwvm.py` | computer | iOS's partition table from logical block 0 |
 | `k93meta.py` | computer | decodes a few scan records |
 | `k94raw.c` | tablet | the K94's **raw** NAND (not PPN): chip IDs, raw pages, pages through the FMI's BCH engine with metadata and per-sector ECC results.  Its own read-only opcode list; `K94.md` has the format |
+| `k94white.py` | computer | undoes the K94's data and metadata whitening on `k94raw ecc` pages (constants read from the 12H321 kernelcache, not stored here) |
 | `build.sh` | computer | builds the tablet tools, static, with the port's cross-compiler container |
 
     sg docker -c "android/nand/build.sh /mnt/development/SlateAndroid/nand-tools"
