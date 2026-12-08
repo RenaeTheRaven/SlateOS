@@ -67,6 +67,8 @@ USE_CAMERA_V4L2_HAL := true
 USE_XML_AUDIO_POLICY_CONF := 1
 
 BOARD_SEPOLICY_DIRS += device/slate/k93/sepolicy
+# the btlinux Bluetooth HAL's domain: init starts no service without one
+BOARD_SEPOLICY_DIRS += system/bt/vendor_libs/linux/sepolicy
 # one rule for the platform's part of the policy (the vendor part cannot
 # carry an fs_use statement on 8.1): sepolicy-plat/fs_use says why
 BOARD_PLAT_PRIVATE_SEPOLICY_DIR := device/slate/k93/sepolicy-plat

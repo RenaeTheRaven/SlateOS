@@ -61,3 +61,12 @@ service wpa_supplicant /vendor/bin/hw/wpa_supplicant \
     class main
     disabled
     oneshot
+
+# Bluetooth's HAL (system/bt/vendor_libs/linux).  Its own rc names the
+# service "btlinux-1.0", which 8.1's init refuses (no '.' in a service name)
+# and so never starts; this is the same service under a name it takes.
+service bt-hal-1-0 /vendor/bin/hw/android.hardware.bluetooth@1.0-service.btlinux
+    class hal
+    user bluetooth
+    group bluetooth net_admin net_bt_admin
+    capabilities NET_ADMIN

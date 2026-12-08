@@ -760,17 +760,12 @@ make_overlay_common() {
             note "no boot splash (SLATE_SPLASH=off)"
         fi
         # K94 boots with androidboot.hardware=k94, so init and ueventd look for
-        # init.k94.rc and ueventd.k94.rc; the ramdisk is the K93 product's.
-        # slate-android lays ramdisk.d over it.  (HALs still resolve: Android
-        # falls back to ro.product.board=k93.)
-        if [ "$BOARD" = k94 ]; then
-            mkdir -p "$OVL/etc/slate-android/ramdisk.d"
-            for rc in init ueventd; do
-                cp "$REPO/android/device/slate/k93/$rc.k93.rc" "$OVL/etc/slate-android/ramdisk.d/$rc.k94.rc" \
-                    && note "ok: $rc.k94.rc (copy of $rc.k93.rc)" \
-                    || note "note: no android/device/slate/k93/$rc.k93.rc"
-            done
-        fi
+        # init.k94.rc and ueventd.k94.rc: the Android image's ramdisk carries
+        # them (device.mk, copies of the k93 ones).  Not laid over it from
+        # here any more: ramdisk.d wins over the image, so a copy made when
+        # the bundle was built hid every later change to them (2026-12-07,
+        # the camera's /dev/video rule).  (HALs still resolve: Android falls
+        # back to ro.product.board=k93.)
         note "ok: slate-android (autostart: ${SLATE_ANDROID_AUTOSTART:-1})"
     fi
     # The time zone: this machine's, the iPad's owner's (stage 2 sets the
