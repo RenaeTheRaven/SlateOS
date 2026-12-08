@@ -131,14 +131,22 @@ Status
 the glass and input events reached the kernel through the apple-z2 driver.
 IRQ count increased from 89 to 118 during touch testing.
 
+**VERIFIED 2026-12-07, Android edition** — `CASCADIA_EDITION=android`
+bundle flashed over kDFU; stage 2 started z2-boot by itself, Android booted
+(`ro.hardware=k94`, boot completed 40 s after its init), and InputReader
+lists "S5L8940X Capacitive TouchScreen" as a direct multi-touch
+touchScreen.  `getevent` inside Android showed taps and swipes: BTN_TOUCH
+DOWN/UP with ABS_MT_POSITION_X/Y every ~16 ms (60 Hz).
+
 Next steps
 ----------
 1. ~~Extract K94 kernelcache `cal-dl-addr`~~ — DONE (0x1000c000, same as K93)
 2. ~~Boot iOS and test touch~~ — DONE (touch works in iOS, confirmed 2026-12-07)
 3. ~~Find root cause~~ — DONE (wrong cal addr + insufficient FLL lock time)
 4. ~~Test on device~~ — DONE, VERIFIED (touch events reach kernel)
-5. **Update p105-stage2 for K94**: add K94 touch-init case with -C 0x1000c000
-6. **Fix make_overlay for K94**: handle K94.mtprops (not just K93.mtprops)
+5. ~~Update p105-stage2 for K94~~ — DONE (07afb70)
+6. ~~Fix make_overlay for K94~~ — DONE (37f7012; init/ueventd.k94.rc in f8cf4ec)
+7. ~~Touch in Android~~ — DONE, VERIFIED (events reach Android's input stack)
 
 
 p105-stage2 changes needed for K94
