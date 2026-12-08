@@ -18,7 +18,8 @@ with them: `STORAGE_ARCHITECTURE.md` section 9.
 | `k93meta.py` | computer | decodes a few scan records |
 | `k94raw.c` | tablet | the K94's **raw** NAND (not PPN): chip IDs, raw pages, pages through the FMI's BCH engine with metadata and per-sector ECC results.  Its own read-only opcode list; `K94.md` has the format |
 | `k94white.py` | computer | undoes the K94's data and metadata whitening on `k94raw ecc` pages (constants read from the 12H321 kernelcache, not stored here) |
-| `k94ftl.py` | computer | reads through the K94's VSVFL and YAFTL (`vpn`, `cxt`, `lpn`); fetches pages with `k94raw batch` over ssh |
+| `k94ftl.py` | computer | reads through the K94's VSVFL and YAFTL (`vpn`, `cxt`, `lpn`, `image PARTITION`); fetches pages with `k94raw batch` over ssh |
+| `k94nand.c` | tablet | the K94's iOS partitions as read-only NBD devices (`parts`, `read`, `serve`): VSVFL, YAFTL, LwVM and the AES on the tablet.  Needs `/tmp/k94keys` from `k94white.py --keys` (RAM only, never git) |
 | `build.sh` | computer | builds the tablet tools, static, with the port's cross-compiler container |
 
     sg docker -c "android/nand/build.sh /mnt/development/SlateAndroid/nand-tools"
@@ -26,6 +27,14 @@ with them: `STORAGE_ARCHITECTURE.md` section 9.
 
     # on the tablet's Linux (not inside Android):
     (setsid nohup /tmp/k93nand serve -n 4 System > /tmp/k93nand.log 2>&1 </dev/null &)
+    mount -t hfsplus -o ro /dev/nbd4 /mnt/ios
+
+    # the K94 (raw NAND): the constants first, from the computer, to RAM
+    python3 android/nand/k94white.py --keys .../kernelcache.12H321.macho k94keys
+    ssh root@10.55.0.2 'umask 077; cat > /tmp/k94keys' < k94keys
+    ssh root@10.55.0.2 'cat > /tmp/k94nand && chmod 755 /tmp/k94nand' < .../k94nand
+    # on the tablet:
+    (setsid nohup /tmp/k94nand serve -n 4 System > /tmp/k94nand.log 2>&1 </dev/null &)
     mount -t hfsplus -o ro /dev/nbd4 /mnt/ios
     ...
     umount /mnt/ios; kill -TERM <pid of the first k93nand>     # and wait for it
