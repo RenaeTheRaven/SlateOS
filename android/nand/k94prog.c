@@ -27,6 +27,9 @@
  *   k94prog erase BUS CE ROWBASE
  *   k94prog raw   BUS CE ROW FILE     (8832 bytes)
  *   k94prog ecc   BUS CE ROW FILE     (8192 data + 10 metadata bytes)
+ *   k94prog put   BUS CE ROW LPN USN FLAGS FILE
+ *                                     a page in iOS's format: FILE's 8192 bytes
+ *                                     encrypted/whitened, metadata whitened
  *   k94prog ecctest BUS CE ROW        one erased page: a pattern in the ECC
  *                                     format, read back through the BCH engine
  *   k94prog test  BUS CE ROWBASE      erased? -> erase -> raw page 0 -> ECC
@@ -38,6 +41,8 @@
 #include "k94raw.c"
 
 static void *k94raw_unused[] __attribute__((unused)) = { (void *)read_id };
+
+#include "k94crypt.h"
 
 static const uint8_t WRITE_OPS[][2] = {
     { 0x60, 0xd0 },     /* block erase */
@@ -368,6 +373,78 @@ static int cmd_ecctest(int bus, int ce, uint32_t row)
     return !(ep == 0 && uecc == 0 && erased == 0 && dok && mok);
 }
 
+/*
+ * iOS's page format (K94.md, "Whitening"): the three Apple constants from
+ * /tmp/k94keys (K94NAND_KEYS), as k94nand reads them.
+ *   user pages (YAFTL flags 0x1000): data AES-128-CBC'd with the FTL's
+ *     filesystem key, IV = LFSR(lpn) -- or with K94PROG_MEDIAKEY's AES-256
+ *     key for Data -- never whitened;
+ *   all other pages (VFL/YAFTL tables): data whitened, AES-128-CBC with the
+ *     IOP's key, IV = LFSR(row);
+ *   metadata of every page: lpn, usn, flags; words XOR table[(row + i) & 0xff].
+ */
+static struct aeskey k_white, k_fs, k_media;
+static uint32_t meta_table[256];
+static int have_media;
+
+static int load_keys(void)
+{
+    const char *path = getenv("K94NAND_KEYS") ? getenv("K94NAND_KEYS") : "/tmp/k94keys";
+    uint8_t b[32 + 1024];
+    FILE *f = fopen(path, "rb");
+    size_t n = f ? fread(b, 1, sizeof(b), f) : 0;
+    if (f)
+        fclose(f);
+    if (n != sizeof(b)) {
+        fprintf(stderr, "k94prog: %s: need the 1056 bytes `k94white.py --keys` writes\n", path);
+        return -1;
+    }
+    aes_tables();
+    if (aes_selftest()) {
+        fprintf(stderr, "k94prog: AES self-test failed\n");
+        return -1;
+    }
+    aes_expand(b, 16, &k_white);
+    aes_expand(b + 16, 16, &k_fs);
+    for (int i = 0; i < 256; i++)
+        meta_table[i] = b[32 + 4 * i] | b[33 + 4 * i] << 8 | b[34 + 4 * i] << 16 |
+                        (uint32_t)b[35 + 4 * i] << 24;
+    const char *mk = getenv("K94PROG_MEDIAKEY");
+    if (mk) {
+        uint8_t k[32];
+        f = fopen(mk, "rb");
+        n = f ? fread(k, 1, 32, f) : 0;
+        if (f)
+            fclose(f);
+        if (n != 32) {
+            fprintf(stderr, "k94prog: %s: need 32 bytes\n", mk);
+            return -1;
+        }
+        aes_expand(k, 32, &k_media);
+        memset(k, 0, sizeof(k));
+        have_media = 1;
+    }
+    return 0;
+}
+
+/* PLAIN (8192 bytes) -> the 8192 + 10 bytes k94prog ecc writes at ROW */
+static void encode_page(uint32_t row, const uint8_t *plain, uint32_t lpn, uint32_t usn,
+                        uint16_t flags, int media, uint8_t *out)
+{
+    memcpy(out, plain, PAGE_DATA);
+    if (flags & 0x1000)
+        cbc_encrypt(media ? &k_media : &k_fs, lpn, out, PAGE_DATA);
+    else
+        cbc_encrypt(&k_white, row, out, PAGE_DATA);
+    uint32_t m[3] = { lpn, usn, flags };
+    uint8_t *p = out + PAGE_DATA;
+    for (int i = 0; i < 3; i++) {
+        uint32_t w = m[i] ^ meta_table[(row + i) & 0xff];
+        for (int j = 0; j < 4 && 4 * i + j < META_BYTES; j++)
+            p[4 * i + j] = w >> 8 * j;      /* only 10 bytes go to the flash */
+    }
+}
+
 static int read_file(const char *path, uint8_t *p, size_t len)
 {
     FILE *f = fopen(path, "rb");
@@ -389,6 +466,7 @@ int main(int argc, char **argv)
 
     if (argc < 5) {
         fprintf(stderr, "usage: k94prog erase|test BUS CE ROWBASE | raw|ecc BUS CE ROW FILE\n"
+                        "       | put BUS CE ROW LPN USN FLAGS FILE\n"
                         "       (K94PROG_ALLOW=BUS:CE:ROWBASE names the one block it may touch)\n");
         return 2;
     }
@@ -401,6 +479,19 @@ int main(int argc, char **argv)
         return 1;
     if (!strcmp(argv[1], "test"))
         return cmd_test(bus, ce, row);
+    if (!strcmp(argv[1], "put") && argc >= 9) {
+        static uint8_t plain[PAGE_DATA], enc[PAGE_DATA + 10];
+        uint32_t lpn = strtoul(argv[5], NULL, 0), usn = strtoul(argv[6], NULL, 0);
+        uint16_t flags = strtoul(argv[7], NULL, 0);
+        if (load_keys() || !read_file(argv[8], plain, PAGE_DATA))
+            return 1;
+        if (getenv("K94PROG_MEDIAKEY") && !(flags & 0x1000)) {
+            fprintf(stderr, "k94prog: the media key is for user pages (flags 0x1000)\n");
+            return 2;
+        }
+        encode_page(row, plain, lpn, usn, flags, have_media, enc);
+        return nand_program(bus, ce, row, enc, PAGE_DATA + 10, 1) ? 1 : 0;
+    }
     if (!strcmp(argv[1], "ecctest"))
         return cmd_ecctest(bus, ce, row);
     if (!strcmp(argv[1], "erase"))
