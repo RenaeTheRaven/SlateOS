@@ -132,3 +132,31 @@ Still to learn before any write: how iBoot finds images (the IMG2 header's
 other words, e.g. +0x30), whether the 6.1.3 LLB/iBoot expect the same
 layout, and the boot-page write path (k94prog writes the normal format;
 boot pages need FMI_CONFIG 0xf0 and the 3 x 512 layout).
+
+## Our own bug: the attack surface of the installed bootchain (started 2026-12-08)
+
+Target: the bootchain already on the iPad (iOS 9.3.5, iBoot-2817.60.2) -- a
+bug there needs no new ticket and no restore.  LLB and iBoot were taken from
+the voted firmware area and decrypted with the published 13G36 keys; LLB
+runs at 0x34000000 (SRAM), iBoot at 0x9ff00000.  Ghidra headless (ARM v7 LE)
+exports their C and strings into ~/dev/k94-iboot-re (local only: Apple code,
+never committed; Ghidra refuses project paths with a '.' element).
+iBoot has stack canaries (__stack_chk_guard at 0x9ff47468): plain stack
+overflows need a leak or, like DRA, a recursion that runs past them.
+
+Parsers that run at power-on on data our NAND writer (or root on iOS)
+controls, iBoot addresses:
+
+| input | where | status |
+|---|---|---|
+| NVRAM banks (nvrm, CHRP) | load 0x9ff3716c, vars 0x9ff32f74 | read: header and data checksums, partition lengths bounded, name/value copies bounded (64/256); only an over-read of an unterminated value -- no write.  Not a way in |
+| `boot-ramdisk` -> HFS+ on System | 0x9ff00bb0 (still present in 9.3.5) | DRA's path; its recursion was fixed in iOS 8 -- HFS+ B-tree code to audit next |
+| NAND partition table (ndrG, block 0 pages 0-1) | 0x9ff0e41c, 0x9ff10008, 0x9ff115d8 (and LLB's copy) | to audit; parsed by LLB too, i.e. earliest |
+| firm images (IMG2 chain, img3 tags before the signature) | 0x9ff00860, image3 0x9ff17dfc, 0x9ff1ffc0 | to audit |
+| APTicket DER (before its signature check) | `ticket`, root-ticket-hash 0x9ff187b0 | to audit |
+| Effaceable (plog) | 0x9ff21e0c, 0x9ff22210 (generation, version, checksum) | to audit |
+| FTL: VFL contexts, yaFTL index blocks | 0x9ff274c8 (restoreIndexBlock), VFL init | to audit; big, old, and fed entirely from NAND |
+
+Next: a Unicorn harness per parser (as tests/test-pcless-ibec.py does for
+iBEC) to run iBoot's own code on crafted inputs, starting with the
+partition table and HFS+.
