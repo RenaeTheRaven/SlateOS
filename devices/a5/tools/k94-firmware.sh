@@ -22,8 +22,13 @@
 #   brcm/BCM4329C0.hcd            the Bluetooth patchram, out of BlueTool
 #   apple/sgx543.fw               the GPU's microkernel, out of the IPSW's kernelcache
 #   apple/h4isp-firmware.bin      the camera ISP's firmware and its sensors'
-#   apple/h4isp-setfile-*.bin     set-files, out of the IPSW's root filesystem
-#                                 (scripts/extract-h4isp-firmware.py)
+#   apple/h4isp-setfile-*.bin     set-files, out of the iPad 2 Wi-Fi's 12H321
+#                                 root filesystem (iPad2,1_8.4.1_12H321_Restore.ipsw,
+#                                 K93_IPSW=): this IPSW's root filesystem key
+#                                 is not recorded, and the K94's files are the
+#                                 K93's byte for byte (the set-files compared
+#                                 by SHA-1 on 2026-12-07; the ISP firmware is
+#                                 one image on every A5 iPad)
 #
 # and this iPad's touch calibration into build/k94/keep/lib/firmware/mtcal.bin.
 #
@@ -31,12 +36,7 @@
 # download, Apple's own URL) by tools/k94-extract-firmware.py and
 # tools/k94-build-bootchain.py, with the public 12H321 keys, and so do the
 # GPU's and the cameras' files.  The rest comes from the iPad's own iOS over
-# ssh, read only: iOS 6.1.3's files are the ones this iPad runs.
-#
-# NOTE: k94-extract-firmware.py and k94-build-bootchain.py do not exist yet.
-# They need the K94 IPSW to be downloaded and analysed first to determine the
-# iBSS/iBEC SHA-256 hashes and patch offsets.  Until then, this script will
-# fail at the boot chain step.
+# ssh, read only: the files of the iOS this iPad runs.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -83,8 +83,21 @@ done
 dkr=(docker run --rm)
 [ "$(uname -s)" = Linux ] && dkr+=(--user "$(id -u):$(id -g)")
 "${dkr[@]}" -v "$ROOT":/cascadia -v "$ipsw":/ipsw.ipsw:ro -w /cascadia "${IMAGE:-cascadia-build}" \
-    bash -c "python3 tools/k94-extract-firmware.py /ipsw.ipsw && python3 tools/k94-build-bootchain.py && mkdir -p build/k94/firmware/apple && python3 scripts/extract-sgx-firmware.py --board k94 /ipsw.ipsw build/k94/firmware/apple/sgx543.fw && python3 scripts/extract-h4isp-firmware.py /ipsw.ipsw build/k94/firmware/apple" \
+    bash -c "python3 tools/k94-extract-firmware.py /ipsw.ipsw && python3 tools/k94-build-bootchain.py && mkdir -p build/k94/firmware/apple && python3 scripts/extract-sgx-firmware.py --board k94 /ipsw.ipsw build/k94/firmware/apple/sgx543.fw" \
     | grep -v '^    0x' || fail "the boot chain did not build (above)"
+
+k93ipsw=
+for c in "${K93_IPSW:-}" "$ROOT/iPad2,1_8.4.1_12H321_Restore.ipsw" "$REPO/iPad2,1_8.4.1_12H321_Restore.ipsw"; do
+    [ -n "$c" ] && [ -f "$c" ] && { k93ipsw=$c; break; }
+done
+if [ -n "$k93ipsw" ]; then
+    say "the cameras' files out of $k93ipsw"
+    "${dkr[@]}" -v "$ROOT":/cascadia -v "$k93ipsw":/k93.ipsw:ro -w /cascadia "${IMAGE:-cascadia-build}" \
+        python3 scripts/extract-h4isp-firmware.py --board k93 /k93.ipsw build/k94/firmware/apple \
+        || fail "the cameras' files did not extract (above)"
+else
+    note "no iPad2,1_8.4.1_12H321_Restore.ipsw (K93_IPSW=): no camera firmware"
+fi
 BC="$ROOT/build/k94/bootchain-v2"
 cp "$BC/iBSS.sigpatched" "$OUT/iBSS.patched"
 cp "$BC/iBEC.autogo.plain.dfu" "$OUT/iBEC.patched.autogo.plain.dfu"
