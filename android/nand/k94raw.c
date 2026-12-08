@@ -12,6 +12,10 @@
  *   k94raw page BUS CE ROW F [LEN]     one page, raw: 00 COL ROW 30, wait
  *                                      (70h), 00, LEN bytes (default 8832 =
  *                                      8192 + 640 spare) by PIO into F
+ *   k94raw scan BUS CE FIRST COUNT [STEP]  a line per page: ECC class, metadata,
+ *                                      first data bytes
+ *   k94raw batch                       pages listed on stdin, binary records out
+ *                                      (for k94ftl.py)
  *   k94raw ecc BUS CE ROW F            one page through the FMI's BCH engine
  *                                      in iOS's format: 8192 data + the
  *                                      metadata into F, ECC result per sector
@@ -410,6 +414,92 @@ static int cmd_ecc(int bus, int ce, uint32_t row, const char *path)
     return r ? 1 : 0;
 }
 
+/* One line per page: ROW CLASS META(10) DATA(first 16), CLASS = D (data,
+ * max bits corrected after it), E (erased), U (an uncorrectable sector), F
+ * (the read itself failed).  Rows FIRST, FIRST+STEP, ... COUNT of them. */
+static int cmd_scan(int bus, int ce, uint32_t first, uint32_t count, uint32_t step)
+{
+    static uint8_t data[PAGE_DATA];
+    uint8_t meta[12], st;
+    uint32_t res[SECTORS], summary;
+
+    if (bus < 0 || bus >= BUSES || ce < 0 || ce > 7 || step == 0 || !claim(bus))
+        return 1;
+    for (uint32_t i = 0; i < count && !stop; i++) {
+        uint32_t row = first + i * step;
+        int erased = 0, uecc = 0, maxbits = 0;
+        if (read_page_ecc(bus, ce, row, data, meta, res, &summary, &st)) {
+            printf("%06x F\n", row);
+            continue;
+        }
+        for (int s = 0; s < SECTORS; s++) {
+            if (res[s] & 2)
+                erased++;
+            else if (res[s] & 5)
+                uecc++;
+            else if ((int)(res[s] >> 16 & 0x1f) > maxbits)
+                maxbits = res[s] >> 16 & 0x1f;
+        }
+        printf("%06x %c%d ", row, erased == SECTORS ? 'E' : uecc ? 'U' : 'D', uecc ? uecc : maxbits);
+        for (int j = 0; j < META_BYTES; j++)
+            printf("%02x", meta[j]);
+        printf(" ");
+        for (int j = 0; j < 16; j++)
+            printf("%02x", data[j]);
+        printf("\n");
+    }
+    fflush(stdout);
+    return 0;
+}
+
+/* Pages listed on stdin, one "BUS CE ROW" a line; for each, an 8208-byte
+ * record on stdout: class ('D', 'E', 'U' or 'F'), max bits corrected, the
+ * number of uncorrectable sectors, 0, then 8192 data bytes and 12 metadata
+ * bytes (10 used), all as read (still whitened).  For a computer-side reader
+ * (k94ftl.py) to fetch many scattered pages in one ssh session. */
+static int cmd_batch(void)
+{
+    static uint8_t rec[4 + PAGE_DATA + 12];
+    uint32_t res[SECTORS], summary;
+    char line[64];
+    int claimed[BUSES] = { 0, 0 };
+
+    while (!stop && fgets(line, sizeof(line), stdin)) {
+        int bus, ce;
+        unsigned row;
+        uint8_t st;
+        if (sscanf(line, "%d %d %x", &bus, &ce, &row) != 3 || bus < 0 || bus >= BUSES ||
+            ce < 0 || ce > 7)
+            return 1;
+        if (!claimed[bus]) {
+            if (!claim(bus))
+                return 1;
+            claimed[bus] = 1;
+        }
+        memset(rec, 0, sizeof(rec));
+        if (read_page_ecc(bus, ce, row, rec + 4, rec + 4 + PAGE_DATA, res, &summary, &st)) {
+            rec[0] = 'F';
+        } else {
+            int erased = 0, uecc = 0, maxbits = 0;
+            for (int s = 0; s < SECTORS; s++) {
+                if (res[s] & 2)
+                    erased++;
+                else if (res[s] & 5)
+                    uecc++;
+                else if ((int)(res[s] >> 16 & 0x1f) > maxbits)
+                    maxbits = res[s] >> 16 & 0x1f;
+            }
+            rec[0] = erased == SECTORS ? 'E' : uecc ? 'U' : 'D';
+            rec[1] = maxbits;
+            rec[2] = uecc;
+        }
+        if (fwrite(rec, 1, sizeof(rec), stdout) != sizeof(rec))
+            return 1;
+        fflush(stdout);
+    }
+    return 0;
+}
+
 static int cmd_ids(void)
 {
     for (int bus = 0; bus < BUSES; bus++) {
@@ -476,6 +566,16 @@ int main(int argc, char **argv)
         open_all();
         return cmd_ecc(atoi(argv[2]), atoi(argv[3]), strtoul(argv[4], NULL, 0), argv[5]);
     }
-    fprintf(stderr, "usage: k94raw ids | k94raw page BUS CE ROW FILE [LEN] | k94raw ecc BUS CE ROW FILE\n");
+    if (argc >= 2 && !strcmp(argv[1], "batch")) {
+        open_all();
+        return cmd_batch();
+    }
+    if (argc >= 6 && !strcmp(argv[1], "scan")) {
+        open_all();
+        return cmd_scan(atoi(argv[2]), atoi(argv[3]), strtoul(argv[4], NULL, 0),
+                        strtoul(argv[5], NULL, 0), argc > 6 ? strtoul(argv[6], NULL, 0) : 1);
+    }
+    fprintf(stderr, "usage: k94raw ids | k94raw page BUS CE ROW FILE [LEN] | k94raw ecc BUS CE ROW FILE\n"
+            "       k94raw scan BUS CE FIRST COUNT [STEP] | k94raw batch < \"BUS CE ROW\" lines\n");
     return 1;
 }
