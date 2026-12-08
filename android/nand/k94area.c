@@ -22,16 +22,23 @@
  *   - garbage collection from the block with the fewest valid pages; new
  *     blocks from the free one erased least; a block whose program fails is
  *     emptied and retired;
+ *   - TRIM, and pages written as all zeros: dropped from the map and noted
+ *     in a trim record in the log (flags 0x4c54), so they stay dropped after
+ *     a crash; a page already empty costs nothing (a sparse image copies at
+ *     the speed of its data);
  *   - writes go to the flash before NBD is answered (no cache), so FLUSH has
- *     nothing to do.  Not handled: TRIM; MLC paired-page loss on power cut
- *     (a cut while programming a page can damage the page programmed with it).
+ *     nothing to do.  Not handled: MLC paired-page loss on power cut (a cut
+ *     while programming a page can damage the page programmed with it).
  *
  *   k94area plan                         the area (reads only)
  *   k94area format [-f]                  erase it, write an empty checkpoint
  *   k94area stat                         mount, print the state
- *   k94area serve [-n FIRST] [PART...]   the iOS partitions read-only (as
- *                                        k94nand) and the area read-write,
- *                                        on the next device after them
+ *   k94area serve [-n FIRST] [PART...] [area:NAME[=SIZE]...]
+ *                                        the iOS partitions read-only (as
+ *                                        k94nand), then the area read-write
+ *                                        on the next devices: whole, or cut
+ *                                        into volumes (the last one without
+ *                                        a size takes the rest)
  * Needs /tmp/k94keys (as k94nand) to read the VFL contexts.
  */
 #define K94NAND_NO_MAIN
@@ -44,6 +51,9 @@ static void *const k94nand_unused[] __attribute__((unused)) = { (void *)serve };
 #define SLOT_HI     240
 #define FL_LX_DATA  0x4c44
 #define FL_LX_CKPT  0x4c43
+#define FL_LX_TRIM  0x4c54
+#define TRIM_MAGIC  0x5434394bu     /* "K94T" */
+#define TRIM_MAX    ((PAGE_DATA - 8) / 8)
 #define CKPT_EVERY  32
 #define NONE        0xffffffffu
 #define POOL_PBS    (2 * BLOCKS_PER_DIE)
@@ -52,6 +62,7 @@ enum { B_FREE, B_OPEN, B_DATA, B_CKPT, B_BAD };
 
 struct ablk {
     uint8_t chip, state, retire;
+    uint8_t trims;          /* holds a trim record newer than the checkpoint */
     uint32_t base;          /* row of page 0 */
     uint32_t erases, seq0;
     uint16_t valid;
@@ -233,7 +244,7 @@ static int prog_checked(int idx, int page, uint32_t lpn, uint32_t seq, uint16_t 
  * when free blocks are short; it writes through here too (in_gc), and may
  * leave an open block that this write then goes on with.
  */
-static int put_page(uint32_t lpn, const uint8_t *plain)
+static int put_rec(uint32_t lpn, uint16_t flags, const uint8_t *plain)
 {
     uint8_t d[PAGE_DATA];
     for (int tries = 0; tries < 8; tries++) {
@@ -252,7 +263,7 @@ static int put_page(uint32_t lpn, const uint8_t *plain)
         memcpy(d, plain, PAGE_DATA);
         scramble(lpn, d);
         int page = open_page++;
-        int r = prog_checked(open_idx, page, lpn, seq_next, FL_LX_DATA, d);
+        int r = prog_checked(open_idx, page, lpn, seq_next, flags, d);
         seq_next++;
         if (r) {
             fprintf(stderr, "k94area: chip %d row 0x%06x: %s\n", A[open_idx].chip,
@@ -263,6 +274,10 @@ static int put_page(uint32_t lpn, const uint8_t *plain)
             if (r > 0)
                 A[open_idx].retire = 3;
             continue;
+        }
+        if (flags == FL_LX_TRIM) {
+            A[open_idx].trims = 1;
+            return 0;
         }
         if (l2p[lpn] != NONE) {
             int o = blk_of(l2p[lpn]);
@@ -276,6 +291,10 @@ static int put_page(uint32_t lpn, const uint8_t *plain)
     return -1;
 }
 
+static int put_page(uint32_t lpn, const uint8_t *plain) { return put_rec(lpn, FL_LX_DATA, plain); }
+
+static int write_ckpt(void);
+
 static int gc_one(void)
 {
     static uint8_t d[PAGE_DATA];
@@ -287,6 +306,12 @@ static int gc_one(void)
             v = i;
     if (v < 0 || (A[v].valid >= PAGES && A[v].retire <= 2)) {
         fprintf(stderr, "k94area: full: nothing to collect\n");
+        return -1;
+    }
+    /* A trim record must outlive what it trims until a checkpoint holds
+     * the map without it; collecting its block first takes one. */
+    if (A[v].trims && write_ckpt()) {
+        fprintf(stderr, "k94area: checkpoint before collecting a trim record failed\n");
         return -1;
     }
     in_gc = 1;
@@ -402,6 +427,8 @@ static int write_ckpt(void)
     n_ck_blk = nb;
     ck_id++;
     ck_next_seq = seq_next;
+    for (int i = 0; i < nA; i++)
+        A[i].trims = 0;
     blocks_since_ckpt = 0;
     ckpt_due = 0;
     r = 0;
@@ -476,6 +503,8 @@ bad:
 
 /* ---- mount ---------------------------------------------------------------- */
 
+static unsigned long mount_trims;
+
 static int by_seq0(const void *a, const void *b)
 {
     uint32_t x = A[*(const int *)a].seq0, y = A[*(const int *)b].seq0;
@@ -493,9 +522,19 @@ static int replay_block(int i, int from, int *end)
             *end = p;
             return 0;
         }
-        if (c != 'D' || fl != FL_LX_DATA || seq < ck_next_seq)
+        if (c != 'D' || (fl != FL_LX_DATA && fl != FL_LX_TRIM) || seq < ck_next_seq)
             continue;               /* a skipped or torn page: the next may be good */
-        if (lpn < L)
+        if (fl == FL_LX_TRIM) {
+            scramble(NONE, d);
+            uint32_t n = rd32(d + 4);
+            if (rd32(d) != TRIM_MAGIC || n > TRIM_MAX)
+                continue;
+            for (uint32_t k = 0; k < n; k++)
+                for (uint32_t l = rd32(d + 8 + 8 * k), cnt = rd32(d + 12 + 8 * k); cnt && l < L; l++, cnt--)
+                    l2p[l] = NONE;
+            A[i].trims = 1;
+            mount_trims++;
+        } else if (lpn < L)
             l2p[lpn] = phys(i, p);
         if (seq >= seq_next)
             seq_next = seq + 1;
@@ -520,12 +559,13 @@ static int area_mount(void)
         char c = page_read(phys(i, 0), d, &lpn, &seq, &fl);
         A[i].state = B_FREE;
         A[i].seq0 = 0;
+        A[i].trims = 0;
         if (c == 'D' && fl == FL_LX_CKPT && lpn % PAGES == 0) {
             ck[i].id = seq;
             ck[i].part = lpn / PAGES + 1;
             if (seq > best)
                 best = seq;
-        } else if (c == 'D' && fl == FL_LX_DATA) {
+        } else if (c == 'D' && (fl == FL_LX_DATA || fl == FL_LX_TRIM)) {
             A[i].state = B_DATA;
             A[i].seq0 = seq;
         } else if (c == 'D')
@@ -611,10 +651,79 @@ static int area_mount(void)
 
 /* ---- NBD ------------------------------------------------------------------ */
 
+/*
+ * Trims.  A logical page that is trimmed, or written as all zeros, reads as
+ * zeros and needs no flash -- but only a record in the log keeps the older
+ * copy from coming back at the next mount, so the pages that hold data are
+ * listed in a trim record (flags 0x4c54: "K94T", n, then n runs of lpn and
+ * count) and dropped from the map once it is written.  Pages already empty
+ * need nothing.  Garbage collection takes a checkpoint before it collects
+ * a block holding a record newer than the last one.
+ */
+static struct { uint32_t n, r[TRIM_MAX][2]; } tl;
+static unsigned long n_trim_rec, n_trim_pages;
+
+static int trim_flush(void)
+{
+    static uint8_t d[PAGE_DATA];
+    if (!tl.n)
+        return 0;
+    memset(d, 0, PAGE_DATA);
+    wr32(d, TRIM_MAGIC);
+    wr32(d + 4, tl.n);
+    for (uint32_t k = 0; k < tl.n; k++) {
+        wr32(d + 8 + 8 * k, tl.r[k][0]);
+        wr32(d + 12 + 8 * k, tl.r[k][1]);
+    }
+    uint32_t n = tl.n;
+    tl.n = 0;
+    if (put_rec(NONE, FL_LX_TRIM, d))
+        return -1;
+    n_trim_rec++;
+    for (uint32_t k = 0; k < n; k++)
+        for (uint32_t l = tl.r[k][0], c = tl.r[k][1]; c; l++, c--) {
+            if (l2p[l] == NONE)
+                continue;
+            int o = blk_of(l2p[l]);
+            if (o >= 0 && A[o].valid)
+                A[o].valid--;
+            l2p[l] = NONE;
+            n_trim_pages++;
+        }
+    return 0;
+}
+
+static int trim_add(uint32_t lpn)
+{
+    if (l2p[lpn] == NONE)
+        return 0;
+    if (tl.n && tl.r[tl.n - 1][0] + tl.r[tl.n - 1][1] == lpn) {
+        tl.r[tl.n - 1][1]++;
+        return 0;
+    }
+    if (tl.n == TRIM_MAX && trim_flush())
+        return -1;
+    tl.r[tl.n][0] = lpn;
+    tl.r[tl.n][1] = 1;
+    tl.n++;
+    return 0;
+}
+
+static int all_zero(const uint8_t *d)
+{
+    for (int i = 0; i < PAGE_DATA; i += 8) {
+        uint64_t w;
+        memcpy(&w, d + i, 8);
+        if (w)
+            return 0;
+    }
+    return 1;
+}
+
 static int area_rd(struct export *e, uint64_t off, uint8_t *buf, uint32_t len)
 {
     static uint8_t d[PAGE_DATA];
-    (void)e;
+    off += e->off;
     while (len) {
         uint32_t lpn = off / PAGE_DATA, o = off % PAGE_DATA;
         uint32_t n = PAGE_DATA - o < len ? PAGE_DATA - o : len;
@@ -644,23 +753,75 @@ static int area_rd(struct export *e, uint64_t off, uint8_t *buf, uint32_t len)
 static int area_wr(struct export *e, uint64_t off, const uint8_t *buf, uint32_t len)
 {
     static uint8_t d[PAGE_DATA];
+    struct export whole = { .off = 0 };
+    off += e->off;
     while (len) {
         uint32_t lpn = off / PAGE_DATA, o = off % PAGE_DATA;
         uint32_t n = PAGE_DATA - o < len ? PAGE_DATA - o : len;
         if (lpn >= L)
             return -1;
-        if (n < PAGE_DATA && area_rd(e, (uint64_t)lpn * PAGE_DATA, d, PAGE_DATA))
+        if (n < PAGE_DATA && area_rd(&whole, (uint64_t)lpn * PAGE_DATA, d, PAGE_DATA))
             return -1;
         memcpy(d + o, buf, n);
-        if (put_page(lpn, d))
+        if (all_zero(d) ? trim_add(lpn) : put_page(lpn, d))
             return -1;
         buf += n;
         off += n;
         len -= n;
     }
+    if (trim_flush())
+        return -1;
     if (ckpt_due && write_ckpt())
         fprintf(stderr, "k94area: checkpoint failed (the log still holds everything)\n");
     return 0;
+}
+
+/* whole logical pages only; a part of one is left as it is */
+static int area_tr(struct export *e, uint64_t off, uint32_t len)
+{
+    off += e->off;
+    uint64_t first = (off + PAGE_DATA - 1) / PAGE_DATA, end = (off + len) / PAGE_DATA;
+    for (uint64_t l = first; l < end && l < L; l++)
+        if (trim_add(l))
+            return -1;
+    if (trim_flush())
+        return -1;
+    if (ckpt_due && write_ckpt())
+        fprintf(stderr, "k94area: checkpoint failed (the log still holds everything)\n");
+    return 0;
+}
+
+/*
+ * Volumes: "area:NAME=SIZE" (SIZE in M or G) one after another from the
+ * area's start, the last "area:NAME" without a size taking the rest.  The
+ * layout is the caller's to keep the same from start to start.
+ */
+static int area_volumes(struct export *ex, int max, char **arg, int n)
+{
+    uint64_t at = 0, total = (uint64_t)L * PAGE_DATA;
+    int nex = 0;
+    for (int i = 0; i < n && nex < max; i++) {
+        char *name = strdup(arg[i] + 5), *eq = strchr(name, '=');
+        uint64_t size = total - at;
+        if (eq) {
+            char *end;
+            *eq = 0;
+            size = strtoull(eq + 1, &end, 10);
+            size <<= *end == 'G' || *end == 'g' ? 30 : 20;
+        } else if (i != n - 1) {
+            fprintf(stderr, "k94area: %s: only the last volume may leave out its size\n", arg[i]);
+            return -1;
+        }
+        if (!size || size % PAGE_DATA || at + size > total) {
+            fprintf(stderr, "k94area: %s does not fit (%llu MiB left)\n", arg[i],
+                    (unsigned long long)((total - at) >> 20));
+            return -1;
+        }
+        ex[nex++] = (struct export){ .name = name, .size = size, .off = at,
+                                     .rd = area_rd, .wr = area_wr, .tr = area_tr };
+        at += size;
+    }
+    return nex;
 }
 
 /* ---- main ----------------------------------------------------------------- */
@@ -680,9 +841,10 @@ static void print_state(const char *what)
         used += l2p[l] != NONE;
     fprintf(stderr, "k94area: %s: %d blocks (%d free, %d open, %d data, %d checkpoint, %d bad); "
             "%u logical pages = %u MiB, %u written; checkpoint %u; erases %u-%u; "
-            "%lu programs, %lu erases, %lu collections (%lu pages moved), %lu lost\n",
+            "%lu programs, %lu erases, %lu collections (%lu pages moved), %lu trim records "
+            "(%lu pages), %lu lost\n",
             what, nA, n[B_FREE], n[B_OPEN], n[B_DATA], n[B_CKPT], n[B_BAD], L, L / 128, used,
-            ck_id, emin, emax, n_prog, n_erase, n_gc, n_gc_copy, n_lost);
+            ck_id, emin, emax, n_prog, n_erase, n_gc, n_gc_copy, n_trim_rec, n_trim_pages, n_lost);
 }
 
 static int format(int force)
@@ -733,7 +895,7 @@ static int format(int force)
 int main(int argc, char **argv)
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: k94area plan | format [-f] | stat | serve [-n FIRST] [PARTITION...]\n");
+        fprintf(stderr, "usage: k94area plan | format [-f] | stat | serve [-n FIRST] [PARTITION...] [area:NAME[=SIZE]...]\n");
         return 2;
     }
     struct sigaction sa = { .sa_handler = on_signal };
@@ -779,8 +941,8 @@ int main(int argc, char **argv)
     double t0 = now_us() / 1e6;
     if (area_mount())
         return 1;
-    fprintf(stderr, "k94area: mounted in %.1f s (%lu blocks replayed)\n", now_us() / 1e6 - t0,
-            mount_replayed);
+    fprintf(stderr, "k94area: mounted in %.1f s (%lu blocks replayed, %lu trim records)\n",
+            now_us() / 1e6 - t0, mount_replayed, mount_trims);
     if (!strcmp(argv[1], "stat")) {
         print_state("state");
         return 0;
@@ -792,14 +954,28 @@ int main(int argc, char **argv)
             a = 4;
         }
         struct export ex[13];
-        int nex = 0;
-        if (argc > a) {
+        char *parts[12], *vols[12];
+        int nex = 0, np = 0, nv = 0;
+        for (int i = a; i < argc; i++) {
+            if (!strncmp(argv[i], "area:", 5)) {
+                if (nv < 12)
+                    vols[nv++] = argv[i];
+            } else if (np < 12)
+                parts[np++] = argv[i];
+        }
+        if (np) {
             if (load_yaftl() || lwvm_load())
                 return 1;
-            nex = part_exports(ex, 12, argv + a, argc - a);
+            nex = part_exports(ex, 12, parts, np);
         }
-        ex[nex++] = (struct export){ .name = "Linux area", .size = (uint64_t)L * PAGE_DATA,
-                                     .rd = area_rd, .wr = area_wr };
+        if (nv) {
+            int k = area_volumes(ex + nex, 13 - nex, vols, nv);
+            if (k < 0)
+                return 1;
+            nex += k;
+        } else
+            ex[nex++] = (struct export){ .name = "Linux area", .size = (uint64_t)L * PAGE_DATA,
+                                         .rd = area_rd, .wr = area_wr, .tr = area_tr };
         int r = serve_exports(first, ex, nex);
         if (seq_next != ck_next_seq && write_ckpt()) {
             fprintf(stderr, "k94area: final checkpoint failed (the log still holds everything)\n");

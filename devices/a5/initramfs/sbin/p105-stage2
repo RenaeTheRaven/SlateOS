@@ -461,6 +461,13 @@ p105_down() {
     B=/bin/busybox
     [ -x "$RESCUE/busybox" ] && B="$RESCUE/busybox"
     msg "P105: $1"
+    # Android first, the way `slate-android stop` does it: /data written out
+    # and unmounted while the storage under it still answers -- a block
+    # device served by a process (the K94's area, k94area) is gone after the
+    # TERM below, and the sync after the KILL would find nobody to write to.
+    # Before the shutdown screen: stop gives the console back.  Bounded, so
+    # the K93/K94 watchdog's 20 s still has room for the rest.
+    [ -x /usr/local/bin/slate-android ] && timeout 12 /usr/local/bin/slate-android stop >/dev/null 2>&1
     # Slate OS's shutdown screen: it outlives the TERM below (the UI and
     # its session see /run/slate-shutdown and leave the screen alone) and
     # goes with the KILL

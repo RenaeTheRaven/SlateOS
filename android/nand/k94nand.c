@@ -526,6 +526,8 @@ struct export {
     int (*rd)(struct export *e, uint64_t off, uint8_t *buf, uint32_t len);
     int (*wr)(struct export *e, uint64_t off, const uint8_t *buf, uint32_t len);  /* NULL: read-only */
     int (*fl)(struct export *e);
+    int (*tr)(struct export *e, uint64_t off, uint32_t len);   /* NULL: no TRIM */
+    uint64_t off;               /* where a volume starts in its source */
     int nbd, sock;
     pid_t child;
     char dev[24];
@@ -558,7 +560,8 @@ static int attach(struct export *e, int idx)
     if (ioctl(e->nbd, NBD_SET_BLKSIZE, 4096UL) ||
         ioctl(e->nbd, NBD_SET_SIZE_BLOCKS, (unsigned long)(e->size / 4096)) ||
         ioctl(e->nbd, NBD_SET_FLAGS, (unsigned long)(NBD_FLAG_HAS_FLAGS |
-              (e->wr ? NBD_FLAG_SEND_FLUSH : NBD_FLAG_READ_ONLY))) ||
+              (e->wr ? NBD_FLAG_SEND_FLUSH : NBD_FLAG_READ_ONLY) |
+              (e->tr ? NBD_FLAG_SEND_TRIM : 0))) ||
         ioctl(e->nbd, NBD_SET_SOCK, sv[0])) {
         perror("nbd ioctl (is the device in use?)");
         return -1;
@@ -627,6 +630,14 @@ static int serve_one(struct export *e)
         break;
     case NBD_CMD_FLUSH:
         if (e->fl && e->fl(e))
+            rp.error = htonl(EIO);
+        break;
+    case NBD_CMD_TRIM:
+        if (!e->tr)
+            rp.error = htonl(EPERM);
+        else if (from + len > e->size)
+            rp.error = htonl(EINVAL);
+        else if (e->tr(e, from, len))
             rp.error = htonl(EIO);
         break;
     default:
