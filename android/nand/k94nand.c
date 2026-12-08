@@ -55,149 +55,7 @@ static uint32_t rd32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | 
 static uint16_t rd16(const uint8_t *p) { return p[0] | p[1] << 8; }
 static uint64_t rd64(const uint8_t *p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
 
-/* ---- AES-128, decryption only ------------------------------------------ */
-
-static uint8_t sbox[256], isbox[256], m9[256], m11[256], m13[256], m14[256];
-
-static uint8_t gmul(uint8_t a, uint8_t b)
-{
-    uint8_t p = 0;
-    while (b) {
-        if (b & 1)
-            p ^= a;
-        a = (uint8_t)(a << 1) ^ (a & 0x80 ? 0x1b : 0);
-        b >>= 1;
-    }
-    return p;
-}
-
-static void aes_tables(void)
-{
-    uint8_t p = 1, q = 1;
-    do {
-        p = p ^ (uint8_t)(p << 1) ^ (p & 0x80 ? 0x1b : 0);
-        q ^= q << 1;
-        q ^= q << 2;
-        q ^= q << 4;
-        if (q & 0x80)
-            q ^= 0x09;
-        uint8_t x = q ^ (uint8_t)(q << 1 | q >> 7) ^ (uint8_t)(q << 2 | q >> 6) ^
-                    (uint8_t)(q << 3 | q >> 5) ^ (uint8_t)(q << 4 | q >> 4);
-        sbox[p] = x ^ 0x63;
-    } while (p != 1);
-    sbox[0] = 0x63;
-    for (int i = 0; i < 256; i++) {
-        isbox[sbox[i]] = i;
-        m9[i] = gmul(i, 9);
-        m11[i] = gmul(i, 11);
-        m13[i] = gmul(i, 13);
-        m14[i] = gmul(i, 14);
-    }
-}
-
-/* AES-128 or AES-256 (len 16 or 32): the round keys */
-struct aeskey {
-    int nr;
-    uint8_t rk[240];
-};
-
-static void aes_expand(const uint8_t *key, int len, struct aeskey *k)
-{
-    uint8_t rcon = 1, *rk = k->rk;
-    int end = len == 32 ? 240 : 176;
-    k->nr = len == 32 ? 14 : 10;
-    memcpy(rk, key, len);
-    for (int i = len; i < end; i += 4) {
-        uint8_t t[4] = { rk[i - 4], rk[i - 3], rk[i - 2], rk[i - 1] };
-        if (i % len == 0) {
-            uint8_t t0 = t[0];
-            t[0] = sbox[t[1]] ^ rcon;
-            t[1] = sbox[t[2]];
-            t[2] = sbox[t[3]];
-            t[3] = sbox[t0];
-            rcon = (uint8_t)(rcon << 1) ^ (rcon & 0x80 ? 0x1b : 0);
-        } else if (len == 32 && i % len == 16) {
-            for (int j = 0; j < 4; j++)
-                t[j] = sbox[t[j]];
-        }
-        for (int j = 0; j < 4; j++)
-            rk[i + j] = rk[i - len + j] ^ t[j];
-    }
-}
-
-static void aes_decrypt_block(const struct aeskey *k, uint8_t s[16])
-{
-    const uint8_t *rk = k->rk;
-    uint8_t t[16];
-    for (int i = 0; i < 16; i++)
-        s[i] ^= rk[16 * k->nr + i];
-    for (int round = k->nr - 1; ; round--) {
-        /* InvShiftRows + InvSubBytes */
-        for (int c = 0; c < 4; c++)
-            for (int r = 0; r < 4; r++)
-                t[r + 4 * c] = isbox[s[r + 4 * ((c - r + 4) % 4)]];
-        for (int i = 0; i < 16; i++)
-            t[i] ^= rk[16 * round + i];
-        if (round == 0) {
-            memcpy(s, t, 16);
-            return;
-        }
-        for (int c = 0; c < 4; c++) {
-            uint8_t *a = t + 4 * c;
-            s[4 * c + 0] = m14[a[0]] ^ m11[a[1]] ^ m13[a[2]] ^ m9[a[3]];
-            s[4 * c + 1] = m9[a[0]] ^ m14[a[1]] ^ m11[a[2]] ^ m13[a[3]];
-            s[4 * c + 2] = m13[a[0]] ^ m9[a[1]] ^ m14[a[2]] ^ m11[a[3]];
-            s[4 * c + 3] = m11[a[0]] ^ m13[a[1]] ^ m9[a[2]] ^ m14[a[3]];
-        }
-    }
-}
-
-static int aes_selftest(void)
-{
-    /* FIPS-197 appendix C.1 (AES-128) and C.3 (AES-256) */
-    static const uint8_t ct128[16] = { 0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30,
-                                       0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4, 0xc5, 0x5a };
-    static const uint8_t ct256[16] = { 0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf,
-                                       0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49, 0x60, 0x89 };
-    uint8_t key[32], b[16];
-    struct aeskey k;
-    for (int i = 0; i < 32; i++)
-        key[i] = i;
-    for (int len = 16; len <= 32; len += 16) {
-        aes_expand(key, len, &k);
-        memcpy(b, len == 16 ? ct128 : ct256, 16);
-        aes_decrypt_block(&k, b);
-        for (int i = 0; i < 16; i++)
-            if (b[i] != (uint8_t)(i * 0x11))
-                return -1;
-    }
-    return 0;
-}
-
-/* the IOP's IV: four rounds of an LFSR over the page number, LE words */
-static void page_iv(uint32_t x, uint8_t iv[16])
-{
-    for (int i = 0; i < 4; i++) {
-        x = x >> 1 ^ (x & 1 ? 0x80000061u : 0);
-        iv[4 * i] = x;
-        iv[4 * i + 1] = x >> 8;
-        iv[4 * i + 2] = x >> 16;
-        iv[4 * i + 3] = x >> 24;
-    }
-}
-
-static void cbc_decrypt(const struct aeskey *k, uint32_t ivpage, uint8_t *d, size_t n)
-{
-    uint8_t prev[16], c[16];
-    page_iv(ivpage, prev);
-    for (size_t o = 0; o < n; o += 16) {
-        memcpy(c, d + o, 16);
-        aes_decrypt_block(k, d + o);
-        for (int i = 0; i < 16; i++)
-            d[o + i] ^= prev[i];
-        memcpy(prev, c, 16);
-    }
-}
+#include "k94crypt.h"      /* AES-128/256, the IOP's IV, CBC */
 
 /* ---- keys ---------------------------------------------------------------- */
 
@@ -609,7 +467,7 @@ static struct part *part_by_name(const char *name)
     return NULL;
 }
 
-static int read_part(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
+static int read_part(struct part *p, const struct aeskey *key, uint64_t off, uint8_t *out, uint32_t len)
 {
     static uint8_t d[PAGE_DATA];
     uint64_t per = chunk_bytes / PAGE_DATA;
@@ -617,7 +475,7 @@ static int read_part(struct part *p, uint64_t off, uint8_t *out, uint32_t len)
         uint64_t c = off / chunk_bytes, in = off % chunk_bytes;
         uint32_t lpn = p->chunk[c] * per + in / PAGE_DATA, o = in % PAGE_DATA;
         uint32_t n = PAGE_DATA - o < len ? PAGE_DATA - o : len;
-        if (c >= p->nchunks || read_lpn(lpn, d, p->key))
+        if (c >= p->nchunks || read_lpn(lpn, d, key))
             return -1;
         memcpy(out, d + o, n);
         out += n;
@@ -653,6 +511,7 @@ static int write_full(int fd, const void *buf, size_t n)
 
 struct export {
     struct part *p;
+    const struct aeskey *key;   /* NULL: NAME:raw, the pages as stored */
     int nbd, sock;
     pid_t child;
     char dev[24];
@@ -686,7 +545,13 @@ static int attach(struct export *e, int idx)
     }
     e->child = fork();
     if (e->child == 0) {
-        close(sv[1]);
+        /* Keep only this device and its kernel-side socket.  An earlier
+         * export's server-side socket inherited here would keep that
+         * export's socket from ever reaching EOF, and shutdown would hang
+         * (seen with System + Data). */
+        for (int fd = 3; fd < 1024; fd++)
+            if (fd != e->nbd && fd != sv[0])
+                close(fd);
         ioctl(e->nbd, NBD_DO_IT);
         ioctl(e->nbd, NBD_CLEAR_QUE);
         ioctl(e->nbd, NBD_CLEAR_SOCK);
@@ -694,8 +559,8 @@ static int attach(struct export *e, int idx)
     }
     close(sv[0]);
     e->sock = sv[1];
-    fprintf(stderr, "k94nand: %s = %s, %llu MB, read-only\n", e->dev, e->p->name,
-            (unsigned long long)(e->p->size >> 20));
+    fprintf(stderr, "k94nand: %s = %s%s, %llu MB, read-only\n", e->dev, e->p->name,
+            e->key ? "" : " as stored", (unsigned long long)(e->p->size >> 20));
     return 0;
 }
 
@@ -715,7 +580,7 @@ static int serve_one(struct export *e)
         int r = 0;
         if (len > sizeof(sbuf) && !(buf = malloc(len)))
             rp.error = htonl(ENOMEM);
-        else if (from + len > e->p->size || read_part(e->p, from, buf, len))
+        else if (from + len > e->p->size || read_part(e->p, e->key, from, buf, len))
             rp.error = htonl(EIO);
         if (write_full(e->sock, &rp, sizeof(rp)) || (!rp.error && write_full(e->sock, buf, len)))
             r = -1;
@@ -752,17 +617,24 @@ static int serve(int first, char **names, int n)
         n = 1;
     }
     for (int i = 0; i < n && nex < 12; i++) {
-        struct part *p = part_by_name(names[i]);
+        char name[48];
+        snprintf(name, sizeof(name), "%s", names[i]);
+        char *suffix = strstr(name, ":raw");
+        int raw = suffix && !suffix[4];
+        if (raw)
+            *suffix = 0;
+        struct part *p = part_by_name(name);
         if (!p) {
             fprintf(stderr, "k94nand: no LwVM partition %s\n", names[i]);
             continue;
         }
-        if (!p->key) {
+        if (!raw && !p->key) {
             fprintf(stderr, "k94nand: %s is encrypted and there is no media key "
                     "(k94aes eff + emftest write /tmp/k94datakey)\n", names[i]);
             continue;
         }
         ex[nex].p = p;
+        ex[nex].key = raw ? NULL : p->key;
         if (attach(&ex[nex], first + nex))
             return 1;
         nex++;

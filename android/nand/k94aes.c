@@ -421,7 +421,16 @@ static int cmd_eff(const char *r1, const char *r2, const char *uidpath)
         printf("locker %s, %d bytes\n", l[0][i].tag, l[0][i].len);
 
     const struct locker *d = find(l[0], n[0], "Dkey"), *v = find(l[0], n[0], "LwVM");
+    const struct locker *bag = find(l[0], n[0], "BAG1");
     int rc = 0;
+    /* BAG1 is not wrapped: magic ("1GAB" as stored), IV (16), key (32) for
+     * systembag.kb's payload */
+    if (bag && bag->len == 52 && (!memcmp(bag->data, "BAG1", 4) || !memcmp(bag->data, "1GAB", 4))) {
+        if (write_secret("/tmp/k94bag1", bag->data + 4, 48))
+            printf("BAG1 locker -> /tmp/k94bag1\n");
+        else
+            rc = 1;
+    }
     if (d && d->len == 40) {
         int r = aes_unwrap(uid, 16, d->data, 40, out);
         printf("Dkey unwrapped with key 0x835: %s\n",
