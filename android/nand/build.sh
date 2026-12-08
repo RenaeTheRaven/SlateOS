@@ -24,6 +24,8 @@ docker run --rm --user "$(id -u):$(id -g)" -v "$ROOT":/src:ro -v "$OUT":/out cas
     $CC -I $T -o /out/k93recover /src/android/nand/k93recover.c $T/ppn.c
     # and the launcher'"'"'s helper that mounts an image file without caching the file itself
     arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/slate-loop /src/android/target/slate-loop.c
+    # the K94'"'"'s raw NAND (no ppn.c: its own read-only opcode list)
+    arm-linux-gnueabihf-gcc -static -O2 -Wall -o /out/k94raw /src/android/nand/k94raw.c
     rm -rf $T
 '
-ls -la "$OUT"/k93scan "$OUT"/k93nand "$OUT"/k93recover "$OUT"/slate-loop
+ls -la "$OUT"/k93scan "$OUT"/k93nand "$OUT"/k93recover "$OUT"/slate-loop "$OUT"/k94raw
