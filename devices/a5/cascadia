@@ -759,15 +759,17 @@ make_overlay_common() {
             rm -f "$OVL/usr/local/bin/slate-splash"
             note "no boot splash (SLATE_SPLASH=off)"
         fi
-        # K94 boots with androidboot.hardware=k94 so init imports init.k94.rc,
-        # but the AOSP device tree only ships init.k93.rc.  Android 8.1's init
-        # does not follow symlinks for imported RC files, so copy the file.
+        # K94 boots with androidboot.hardware=k94, so init and ueventd look for
+        # init.k94.rc and ueventd.k94.rc; the ramdisk is the K93 product's.
+        # slate-android lays ramdisk.d over it.  (HALs still resolve: Android
+        # falls back to ro.product.board=k93.)
         if [ "$BOARD" = k94 ]; then
             mkdir -p "$OVL/etc/slate-android/ramdisk.d"
-            cp "${AOSP:-}/out/target/product/k93/root/init.k93.rc" "$OVL/etc/slate-android/ramdisk.d/init.k94.rc" 2>/dev/null \
-                || cp "$REPO/android/target/init.k93.rc" "$OVL/etc/slate-android/ramdisk.d/init.k94.rc" 2>/dev/null \
-                || note "note: no init.k93.rc source; on K94, copy it manually to /etc/slate-android/ramdisk.d/init.k94.rc"
-            [ -s "$OVL/etc/slate-android/ramdisk.d/init.k94.rc" ] && note "ok: init.k94.rc (copy of init.k93.rc for Android hardware name)"
+            for rc in init ueventd; do
+                cp "$REPO/android/device/slate/k93/$rc.k93.rc" "$OVL/etc/slate-android/ramdisk.d/$rc.k94.rc" \
+                    && note "ok: $rc.k94.rc (copy of $rc.k93.rc)" \
+                    || note "note: no android/device/slate/k93/$rc.k93.rc"
+            done
         fi
         note "ok: slate-android (autostart: ${SLATE_ANDROID_AUTOSTART:-1})"
     fi
