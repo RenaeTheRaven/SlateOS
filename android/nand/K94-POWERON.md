@@ -190,3 +190,58 @@ Conclusion: the HFS+ path is not where our bug is.  Next targets with the
 same harness: the NAND partition table (needs a fake NAND driver vtable at
 fs+0x44: page read 0xb8, partition callbacks 0xc0-0xc5), img3 tag parsing
 before the signature check, the APTicket DER parser, and effaceable.
+
+### Emulator fix, HFS+ rerun (2026-12-08)
+
+The first harness checked heap accesses with Unicorn memory hooks.  In
+Unicorn 2.1.4 a hooked load inside a Thumb IT block leaves stale IT state,
+so the instructions after the block run as conditional and get skipped
+(seen in the partition constructor: `ldr r3, [r5, #0x2c8]` never ran).
+`ibootemu.py` now has no per-access hooks: every block ends flush against
+an unmapped guard page (one before it too), alignment slack after the end
+carries a canary checked after each call and on free, freed blocks are
+unmapped, iBoot's code is mapped read-only.
+
+HFS+ rerun on the fixed emulator, 10 minutes: 16,854 volumes, 405 edges,
+no write out of bounds; the same 1-byte over-read (0x9ff34682); 385 inputs
+end in iBoot's own panics (e.g. the extents-file recursion check).  The
+first run's conclusion holds.
+
+### The NAND partition table under emulation (2026-12-08)
+
+`fuzz_ptab.py` runs iBoot's partition code as iBoot's caller (0x9ff129f0)
+sets it up: a 0x32c-byte provider holding iBoot's own helpers (alloc,
+memcpy, memset, compare, properties, create partition), the constructor
+0x9ff0dbf4 (the object lives at provider+0x320), then the loader at obj+4
+(0x9ff0e41c).  Only the NAND driver's slots 0xb8-0xbf and the geometry are
+Python; the geometry is the K94's own as its table records it (8 CEs, 8304
+blocks per CE, 128 pages, 8 KiB pages, 640 spare bytes).  Publishing a
+partition (slot 0xc6) starts the NVRAM / firmware / effaceable readers;
+here it is recorded only (those are their own targets).  A second phase
+calls read-page and is-bad on every partition at the edges of the width
+and depth it declares.
+
+Verified with the iPad's real table (voted from the backup, local only):
+iBoot reads it from CE 0 page 0, creates boot, plog, nvrm, firm, fsys,
+scfg, diag, fbbt, hands the 20 substitution entries to the driver and
+publishes every partition -- the same as on the iPad.
+
+Fuzzing, load only, 10 minutes: 148,374 tables, 609 edges, nothing out of
+bounds; 3 tables panic by design (substitution count 0 -> malloc(0)).  With
+the probe phase, 10 minutes: 706 runs (each load asks is-bad for all
+66,432 blocks), 793 edges, no write.
+
+Found (read only): is-bad (0x9ff1113c) tests bit BITIDX(part, ce, block)
+(0x9ff10828) of a 256-bit map in the table, at `table + 0x22e +
+(idx >> 5) * 4`, before it checks the range.  BITIDX covers only the
+small partitions (boot 0-7, plog 8-15, nvrm 16-63, firm 64-127 on this
+iPad); for fsys and past a partition's end it is 0xffffffff, a read
+~512 MiB past the table.  With a crafted table the index (so the address)
+follows the table's sizes: reads from a few KiB to hundreds of MiB away
+(pc 0x9ff1117a).  It reads one bit: at most a wrong bad-block answer or a
+crash, no write.
+
+Conclusion so far: neither HFS+ nor the partition table gives a write.
+Next: the readers publishing starts (NVRAM was read statically; effaceable
+0x9ff21e0c / 0x9ff22210 and the firmware images), img3 tag parsing before
+the signature check, and the APTicket DER parser.
